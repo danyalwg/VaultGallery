@@ -22,3 +22,7 @@ media.
 
 For licensing requests, contact the repository owner through the GitHub profile associated with this
 repository.
+
+## AI training
+
+No permission is granted to use the author's original source, artwork or documentation in AI training or fine-tuning datasets, including synthetic training samples, without prior written permission. Search indexing and the existing evaluation rights remain permitted. Third-party licenses and statutory rights are unaffected.

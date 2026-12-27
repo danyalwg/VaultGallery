@@ -5,6 +5,9 @@
 
   # Vault Gallery
 
+  **[Install the release](https://github.com/danyalwg/VaultGallery/releases/tag/v1.0.0) · [Build from source](#build-70-quick-start) · [Privacy](PRIVACY.md) · [Recovery](SECURE_GALLERY.md)**
+
+
   ### A local-first, flagship-focused Android gallery with a full private gallery built in
 
   **Version 1 · The only public release line**
@@ -822,3 +825,24 @@ otherwise, the Vault Gallery application code is not offered under an open-sourc
   <strong>Vault Gallery · Version 1</strong><br>
   Local-first media, deliberate interaction, and a private gallery that still feels like a gallery.
 </div>
+
+## Build 70 quick start
+
+The downloadable Version 1 release is the earlier build 66. For the updated selection, messaging albums and editing changes use the main branch. Use Git LFS so both AI assets arrive as model files. A ZIP containing only LFS pointers will not work.
+
+On Windows install Git with Git LFS, JDK 17 and Android Studio with SDK Platform 35. Configure the SDK in Android Studio and use an ARM64 phone running Android 10 or newer. In PowerShell:
+
+```powershell
+git lfs install
+git clone https://github.com/danyalwg/VaultGallery.git
+cd VaultGallery
+git lfs pull
+git lfs fsck
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
+```
+
+The debug APK is in `app/build/outputs/apk/debug/`. If signing certificates differ, back up your media and verify recovery before considering any uninstall. For an isolated install use `-PisolatedGalleryQa=true` with the Gradle command. This changes the debug application ID. Start with a disposable photo and test a copy, export and recovery before trusting important media.
+
+[Build 70 verification](https://github.com/danyalwg/VaultGallery/actions/runs/52130301408) passed. Local verification covered 79 JVM tests, lint and both APK builds. Volume-key behavior needs a physical device check.
+
+See [source terms](SOURCE_LICENSE.md) for evaluation rights and the AI training restriction.
