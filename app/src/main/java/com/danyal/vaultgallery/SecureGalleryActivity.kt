@@ -229,9 +229,9 @@ class SecureGalleryActivity : FragmentActivity() {
         returningFromHome = true
         super.onUserLeaveHint()
     }
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
         if (event.isVolumeUpPress()) onVolumeUp?.invoke()
-        return super.dispatchKeyEvent(event)
+        return super.onKeyDown(keyCode, event)
     }
     private val secureViewModel by viewModels<SecureGalleryViewModel>()
     private var biometricInProgress = false
