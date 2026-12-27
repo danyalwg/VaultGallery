@@ -14,6 +14,7 @@ import androidx.work.WorkManager
 import com.danyal.vaultgallery.core.GalleryLogic
 import com.danyal.vaultgallery.data.MediaKind
 import com.danyal.vaultgallery.security.SecureItem
+import com.danyal.vaultgallery.security.IncorrectVaultCredential
 import com.danyal.vaultgallery.security.SecureVault
 import com.danyal.vaultgallery.security.SecureStoragePolicy
 import com.danyal.vaultgallery.security.SecureUnlockPolicy
@@ -43,6 +44,7 @@ import kotlin.coroutines.coroutineContext
 
 data class SecureGalleryState(
     val configured: Boolean = false,
+    val recoveryRequired: Boolean = false,
     val unlocked: Boolean = false,
     val busy: Boolean = false,
     val progress: String? = null,
@@ -70,10 +72,26 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
     private val vault = SecureVault(application)
     private val attemptPrefs = application.getSharedPreferences("secure-auth-attempts", 0)
     private val userPrefs = application.getSharedPreferences("secure-user-settings", 0)
-    private var master: ByteArray? = null
+    @Volatile private var master: ByteArray? = null
+    private var unlockGeneration = 0L
+
+    @Synchronized private fun beginUnlock(): Long {
+        _state.value = _state.value.copy(busy = true, error = null)
+        return ++unlockGeneration
+    }
+
+    @Synchronized private fun acceptUnlock(generation: Long, key: ByteArray): Boolean {
+        if (generation != unlockGeneration) {
+            key.fill(0)
+            return false
+        }
+        attemptPrefs.edit().clear().apply()
+        master = key
+        SecureAccessSession.install(key)
+        return true
+    }
     private var lockJob: Job? = null
     private var createJob: Job? = null
-    private var externalAccessUntilMs: Long = 0L
     private var legacyMigrationStarted = false
     private var pendingUris = ArrayList<Uri>()
     private var pendingImportMove = false
@@ -83,6 +101,7 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
     private val _state = MutableStateFlow(
         SecureGalleryState(
             configured = vault.isConfigured(),
+            recoveryRequired = !vault.isConfigured() && runCatching { vault.hasExistingVaultFiles() }.getOrDefault(true),
             biometricEnabled = vault.isBiometricEnabled(),
             unlockPolicy = runCatching {
                 SecureUnlockPolicy.valueOf(userPrefs.getString("unlock_policy", null) ?: SecureUnlockPolicy.BIOMETRIC_OR_PIN.name)
@@ -105,6 +124,7 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun setup(secret: String, confirmation: String) {
+        if (_state.value.recoveryRequired) return
         if (secret != confirmation) {
             _state.value = _state.value.copy(error = "PIN or passphrase confirmation does not match")
             return
@@ -113,21 +133,19 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
             _state.value = _state.value.copy(error = "Use exactly four digits")
             return
         }
-        _state.value = _state.value.copy(busy = true, error = null)
+        val generation = beginUnlock()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { vault.setup(secret.toCharArray()) }
                 .onSuccess { key ->
-                    attemptPrefs.edit().clear().apply()
-                    master = key
-                    SecureAccessSession.install(key)
-                    publishUnlocked(key)
-                    importPending()
+                    if (!acceptUnlock(generation, key)) return@onSuccess
+                    if (publishUnlocked(key)) importPending()
                 }
                 .onFailure { _state.value = _state.value.copy(busy = false, error = it.message ?: "Secure Gallery setup failed") }
         }
     }
 
     fun unlock(secret: String) {
+        if (_state.value.recoveryRequired) return
         val now = System.currentTimeMillis()
         val blockedUntil = attemptPrefs.getLong("blocked_until", 0L)
         if (now < blockedUntil) {
@@ -135,17 +153,24 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
             _state.value = _state.value.copy(error = "Try again in $seconds seconds")
             return
         }
+        val generation = beginUnlock()
         viewModelScope.launch(Dispatchers.IO) {
-            _state.value = _state.value.copy(busy = true, error = null)
             runCatching { vault.unlock(secret.toCharArray()) }
                 .onSuccess { key ->
-                    attemptPrefs.edit().clear().apply()
-                    master = key
-                    SecureAccessSession.install(key)
-                    publishUnlocked(key)
-                    importPending()
+                    if (!acceptUnlock(generation, key)) return@onSuccess
+                    if (publishUnlocked(key)) {
+                        if (vault.recoveredWithoutAlbumMetadata()) {
+                            _state.value = _state.value.copy(notice = "Recovered media is available. Original album names and other catalog details could not be verified.")
+                        }
+                        importPending()
+                    }
                 }
                 .onFailure {
+                    if (it !is IncorrectVaultCredential) {
+                        android.util.Log.w("VaultRecovery", "Secure unlock stopped: ${it.javaClass.simpleName}")
+                        showVaultRecoveryRequired()
+                        return@onFailure
+                    }
                     val failures = (attemptPrefs.getInt("failures", 0) + 1).coerceAtMost(10)
                     val delaySeconds = (1L shl failures.coerceAtMost(5)).coerceAtMost(30L)
                     attemptPrefs.edit().putInt("failures", failures).putLong("blocked_until", System.currentTimeMillis() + delaySeconds * 1000).apply()
@@ -154,15 +179,17 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    fun lock() {
+    fun lock() = lockVault(keepPlayback = false)
+
+    @Synchronized private fun lockVault(keepPlayback: Boolean) {
+        unlockGeneration++
         lockJob?.cancel()
         // Publish the locked UI before any best-effort cleanup. A cache/provider cleanup failure
         // must never leave decrypted thumbnails or the vault grid visible.
         val keyToClear = master
         master = null
-        externalAccessUntilMs = 0L
         _state.value = _state.value.copy(unlocked = false, busy = false, progress = null, items = emptyList(), trashItems = emptyList(), error = null)
-        runCatching { SecureAccessSession.clear() }
+        runCatching { SecureAccessSession.clear(keepPlayback) }
         runCatching { vault.closeMetadata() }
         runCatching { thumbnailCache.evictAll() }
         keyToClear?.fill(0)
@@ -174,23 +201,25 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
         // External read grants never extend the unlocked UI lifetime. Locking revokes them.
         val timeout = _state.value.lockTimeoutMs
         if (timeout == 0L) {
-            lock()
+            lockVault(keepPlayback = true)
         } else {
             lockJob = viewModelScope.launch {
                 delay(timeout)
-                lock()
+                lockVault(keepPlayback = true)
             }
         }
     }
 
-    fun authorizeExternalAccess(durationMs: Long) {
-        externalAccessUntilMs = System.currentTimeMillis() + durationMs.coerceIn(60_000L, 60 * 60_000L)
+    @Synchronized fun playbackUri(item: SecureItem, recipient: String, durationMs: Long): Uri? {
+        val key = master ?: return null
+        return SecureAccessSession.grant(getApplication(), recipient, item, vault.playbackKey(key, item),
+            durationMs.coerceIn(60_000L, 60 * 60_000L))
     }
 
     fun onForegrounded() {
         lockJob?.cancel()
         lockJob = null
-        externalAccessUntilMs = 0L
+        SecureAccessSession.revokePlayback()
     }
 
     fun setLockTimeout(timeoutMs: Long) {
@@ -229,15 +258,12 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
         .getOrNull()
 
     fun completeBiometricUnlock(authenticatedCipher: Cipher) {
+        val generation = beginUnlock()
         viewModelScope.launch(Dispatchers.IO) {
-            _state.value = _state.value.copy(busy = true, error = null)
             runCatching { vault.completeBiometricUnlock(authenticatedCipher) }
                 .onSuccess { key ->
-                    attemptPrefs.edit().clear().apply()
-                    master = key
-                    SecureAccessSession.install(key)
-                    publishUnlocked(key)
-                    importPending()
+                    if (!acceptUnlock(generation, key)) return@onSuccess
+                    if (publishUnlocked(key)) importPending()
                 }
                 .onFailure { _state.value = _state.value.copy(busy = false, error = "Biometric unlock failed. Use your PIN or passphrase.") }
         }
@@ -560,12 +586,16 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
         }
     }
 
-    fun saveEditedImage(source: SecureItem, bitmap: Bitmap, replaceOriginal: Boolean = false, exportOptions: PhotoExportOptions? = null) {
-        val key = master ?: return reportError("Vault is locked")
-        val safeReplace = replaceOriginal && canSafelyOverwritePhoto(source.mimeType)
+    fun saveEditedImage(source: SecureItem, bitmap: Bitmap, exportOptions: PhotoExportOptions? = null, onFinished: (Result<Unit>) -> Unit) {
+        val key = master ?: run {
+            bitmap.recycle()
+            onFinished(Result.failure(IllegalStateException("Vault is locked")))
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
-            _state.value = _state.value.copy(busy = true, error = null, progress = "Saving encrypted edit")
-            runCatching {
+            _state.value = _state.value.copy(busy = true, error = null, progress = "Saving secure copy")
+            var temporary: File? = null
+            val result = runCatching {
                 val output = ByteArrayOutputStream()
                 val preservePng = exportOptions == null && source.mimeType.equals("image/png", true)
                 val preserveWebp = exportOptions == null && Build.VERSION.SDK_INT >= 30 && source.mimeType.equals("image/webp", true)
@@ -580,7 +610,7 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
                 val mimeType = requestedFormat?.mimeType ?: if (preservePng) "image/png" else if (preserveWebp) "image/webp" else "image/jpeg"
                 val extension = requestedFormat?.extension ?: if (preservePng) "png" else if (preserveWebp) "webp" else "jpg"
                 val quality = exportOptions?.quality?.coerceIn(1, 100) ?: if (format == Bitmap.CompressFormat.JPEG) 95 else 100
-                val temporary = if (requestedFormat == PhotoOutputFormat.HEIC || requestedFormat == PhotoOutputFormat.AVIF) {
+                temporary = if (requestedFormat == PhotoOutputFormat.HEIC || requestedFormat == PhotoOutputFormat.AVIF) {
                     ModernImageEncoder.encodeToPrivateTemporaryFile(
                         getApplication<Application>().cacheDir,
                         bitmap,
@@ -599,31 +629,32 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
                     if (it !== encoded) encoded.fill(0)
                 }
                 try {
-                    vault.importEditedImage(key, source, bytes, bitmap.width, bitmap.height, mimeType, extension, retainSourceName = safeReplace)
-                    if (safeReplace) vault.delete(key, source)
+                    vault.importEditedImage(key, source, bytes, bitmap.width, bitmap.height, mimeType, extension)
                 } finally {
                     bytes.fill(0)
-                    temporary?.let(ModernImageEncoder::securelyDelete)
-                    bitmap.recycle()
                 }
-            }.onSuccess { publishUnlocked(key) }
-                .onFailure { _state.value = _state.value.copy(busy = false, progress = null, error = it.message ?: "Could not save edited image") }
+                Unit
+            }
+            temporary?.let(ModernImageEncoder::securelyDelete)
+            bitmap.recycle()
+            finishEditedCopy(key, result, onFinished)
         }
     }
 
-    fun saveEditedVideo(source: SecureItem, editedFile: File, width: Int, height: Int, durationMs: Long, replaceOriginal: Boolean = false) {
+    fun saveEditedVideo(source: SecureItem, editedFile: File, width: Int, height: Int, durationMs: Long, onFinished: (Result<Unit>) -> Unit) {
         val key = master ?: run {
             editedFile.delete()
-            return reportError("Vault is locked")
+            onFinished(Result.failure(IllegalStateException("Vault is locked")))
+            return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            _state.value = _state.value.copy(busy = true, error = null, progress = "Encrypting edited video")
-            runCatching {
+            _state.value = _state.value.copy(busy = true, error = null, progress = "Saving secure copy")
+            val result = runCatching {
                 val base = source.name.substringBeforeLast('.', source.name)
                 vault.importGeneratedFile(
                     key,
                     editedFile,
-                    if (replaceOriginal) source.name else "${base}_edited_${System.currentTimeMillis()}.mp4",
+                    "${base}_edited_${System.currentTimeMillis()}.mp4",
                     "video/mp4",
                     source.albumName,
                     width,
@@ -635,10 +666,22 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
                     source.latitude,
                     source.longitude,
                 )
-                if (replaceOriginal) vault.delete(key, source)
-            }.onSuccess { publishUnlocked(key) }
-                .onFailure { _state.value = _state.value.copy(busy = false, progress = null, error = it.message ?: "Could not save edited video") }
+                Unit
+            }
             editedFile.delete()
+            finishEditedCopy(key, result, onFinished)
+        }
+    }
+
+    private suspend fun finishEditedCopy(key: ByteArray, result: Result<Unit>, onFinished: (Result<Unit>) -> Unit) {
+        if (master !== key) return
+        val outcome = if (result.isSuccess && !publishUnlocked(key)) {
+            Result.failure(IllegalStateException("The copy was written, but Secure Gallery could not refresh. Check recovery before retrying."))
+        } else result
+        withContext(Dispatchers.Main.immediate) {
+            if (master !== key) return@withContext
+            _state.value = _state.value.copy(busy = false, progress = null)
+            onFinished(outcome)
         }
     }
 
@@ -1000,10 +1043,21 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
         _state.value = SecureGalleryState(configured = false)
     }
 
-    private fun publishUnlocked(key: ByteArray) {
-        val all = vault.list(key, includeTrashed = true)
+    private fun showVaultRecoveryRequired() {
+        lock()
+        _state.value = _state.value.copy(recoveryRequired = true)
+    }
+
+    private fun publishUnlocked(key: ByteArray): Boolean {
+        if (master !== key) return false
+        val all = try {
+            vault.list(key, includeTrashed = true, validateEmpty = true)
+        } catch (_: Exception) {
+            if (master === key) showVaultRecoveryRequired()
+            return false
+        }
         val visible = all.filterNot { it.isTrashed }
-        _state.value = _state.value.copy(
+        val next = _state.value.copy(
             configured = true,
             unlocked = true,
             busy = false,
@@ -1017,6 +1071,10 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
             biometricEnabled = vault.isBiometricEnabled(),
             error = null,
         )
+        synchronized(this) {
+            if (master !== key) return false
+            _state.value = next
+        }
         if (!legacyMigrationStarted && visible.any { it.storagePolicy == SecureStoragePolicy.ENCRYPTED }) {
             legacyMigrationStarted = true
             viewModelScope.launch(Dispatchers.IO) {
@@ -1034,6 +1092,7 @@ class SecureGalleryViewModel(application: Application) : AndroidViewModel(applic
                 }
             }
         }
+        return true
     }
 
     override fun onCleared() {

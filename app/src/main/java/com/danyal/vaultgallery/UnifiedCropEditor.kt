@@ -51,6 +51,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.danyal.vaultgallery.ui.VaultSecondary
@@ -74,7 +76,9 @@ internal fun UnifiedCropEditor(
     onCancel: () -> Unit,
     onDone: (Bitmap) -> Unit,
 ) {
+    androidx.activity.compose.BackHandler(onBack = onCancel)
     var bitmap by remember(source) { mutableStateOf(source) }
+    val displayBitmap = rememberPhotoDisplay(bitmap)
     var crop by remember(bitmap) { mutableStateOf(Rect(.05f, .05f, .95f, .95f)) }
     var ratio by remember(bitmap) { mutableStateOf<CropRatio?>(standardCropRatios[0]) }
     var overlay by remember { mutableStateOf(CropOverlay.THIRDS) }
@@ -166,7 +170,10 @@ internal fun UnifiedCropEditor(
                 // Do not key this input handler with crop. Doing so cancels and recreates the
                 // gesture after every movement, which is exactly the "nothing moves until I lift"
                 // failure. Updated-state references let one uninterrupted gesture own all frames.
-                Modifier.fillMaxSize().onSizeChanged { canvasSize = it }.pointerInput(bitmap, canvasSize) {
+                Modifier.fillMaxSize()
+                    .semantics { contentDescription = "Crop canvas" }
+                    .onSizeChanged { canvasSize = it }
+                    .pointerInput(bitmap, canvasSize) {
                     var drag: CropDrag? = null
                     detectDragGestures(
                         onDragStart = { point -> drag = cropHitTarget(point, latestCrop, canvasSize, bitmap.width, bitmap.height) },
@@ -180,7 +187,9 @@ internal fun UnifiedCropEditor(
             ) {
                 val fitted = fittedImageRect(size.width, size.height, bitmap.width, bitmap.height)
                 drawIntoCanvas { canvas ->
-                    canvas.nativeCanvas.drawBitmap(bitmap, null, android.graphics.RectF(fitted.left, fitted.top, fitted.right, fitted.bottom), android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG))
+                    displayBitmap?.let {
+                        canvas.nativeCanvas.drawBitmap(it, null, android.graphics.RectF(fitted.left, fitted.top, fitted.right, fitted.bottom), android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG))
+                    }
                 }
                 val frame = Rect(
                     fitted.left + crop.left * fitted.width,
@@ -280,13 +289,30 @@ internal fun updateCropRect(
     bottom = bottom.coerceIn(top + .05f, 1f)
     if (lockedRatio != null && lockedRatio.isFinite() && lockedRatio > 0f) {
         val normalizedRatio = lockedRatio * imageHeight / imageWidth.toFloat()
-        val anchorX = if (drag == CropDrag.TOP_LEFT || drag == CropDrag.BOTTOM_LEFT) right else left
-        val anchorY = if (drag == CropDrag.TOP_LEFT || drag == CropDrag.TOP_RIGHT) bottom else top
-        var width = abs((if (drag == CropDrag.TOP_LEFT || drag == CropDrag.BOTTOM_LEFT) left else right) - anchorX).coerceAtLeast(.05f)
-        var height = width / normalizedRatio
-        if (height > 1f) { height = 1f; width = height * normalizedRatio }
-        if (drag == CropDrag.TOP_LEFT || drag == CropDrag.BOTTOM_LEFT) left = (anchorX - width).coerceAtLeast(0f) else right = (anchorX + width).coerceAtMost(1f)
-        if (drag == CropDrag.TOP_LEFT || drag == CropDrag.TOP_RIGHT) top = (anchorY - height).coerceAtLeast(0f) else bottom = (anchorY + height).coerceAtMost(1f)
+        val leftHandle = drag == CropDrag.TOP_LEFT || drag == CropDrag.BOTTOM_LEFT
+        val topHandle = drag == CropDrag.TOP_LEFT || drag == CropDrag.TOP_RIGHT
+        val anchorX = if (leftHandle) right else left
+        val anchorY = if (topHandle) bottom else top
+        val horizontalOutward = (if (leftHandle) -dx else dx)
+        val verticalOutwardAsWidth = (if (topHandle) -dy else dy) * normalizedRatio
+        // A locked-ratio handle can be dragged along either axis. Use the axis with the
+        // stronger ratio-adjusted movement so vertical-only drags resize too, while a
+        // diagonal drag still follows the finger instead of waiting for pointer-up.
+        val widthDelta = if (abs(horizontalOutward) >= abs(verticalOutwardAsWidth)) {
+            horizontalOutward
+        } else {
+            verticalOutwardAsWidth
+        }
+        val maxWidth = min(
+            if (leftHandle) anchorX else 1f - anchorX,
+            (if (topHandle) anchorY else 1f - anchorY) * normalizedRatio,
+        )
+        val boundedMaximum = maxWidth.coerceAtLeast(.001f)
+        val boundedMinimum = min(.05f, boundedMaximum)
+        val width = (original.width + widthDelta).coerceIn(boundedMinimum, boundedMaximum)
+        val height = width / normalizedRatio
+        if (leftHandle) left = anchorX - width else right = anchorX + width
+        if (topHandle) top = anchorY - height else bottom = anchorY + height
     }
     return Rect(left, top, right, bottom)
 }

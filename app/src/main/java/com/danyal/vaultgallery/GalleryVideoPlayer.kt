@@ -133,6 +133,9 @@ internal fun SamsungAdjacentVideoChrome(
     }
 }
 
+internal fun android.view.KeyEvent.isVolumeUpPress() =
+    keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP && action == android.view.KeyEvent.ACTION_DOWN && repeatCount == 0
+
 internal enum class GalleryAudioFocusBehavior { FOLLOW_ANDROID, CONTINUE_PLAYBACK }
 
 internal fun galleryAudioFocusBehavior(context: android.content.Context): GalleryAudioFocusBehavior = runCatching {
@@ -552,6 +555,21 @@ internal fun SamsungInlineVideoPlayer(
     onCaptureFrame: (() -> Unit)? = null,
 ) {
     val videoZoomState = rememberZoomState()
+    val host = androidx.compose.ui.platform.LocalContext.current
+    val unmute by androidx.compose.runtime.rememberUpdatedState(onMutedChange)
+    DisposableEffect(host, player, muted) {
+        val listener: (() -> Unit)? = if (muted) ({ unmute(false) }) else null
+        when (host) {
+            is MainGalleryActivity -> host.onVolumeUp = listener
+            is SecureGalleryActivity -> host.onVolumeUp = listener
+        }
+        onDispose {
+            when (host) {
+                is MainGalleryActivity -> host.onVolumeUp = null
+                is SecureGalleryActivity -> host.onVolumeUp = null
+            }
+        }
+    }
     var currentPosition by remember(player, mediaKey) { mutableLongStateOf(0L) }
     var duration by remember(player, mediaKey) { mutableLongStateOf(durationHintMs.coerceAtLeast(0L)) }
     var playing by remember(player, mediaKey) { mutableStateOf(false) }

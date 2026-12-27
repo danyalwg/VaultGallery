@@ -7,13 +7,12 @@ the shared design system.
 
 - Independent trim start/end handles
 - Transport playhead and playback-preserving seeking
-- Movable crop frame
-- Rotation and output sizing
-- Speed and mute
+- Transform workspace with a movable crop frame, aspect presets and rotation
+- Output sizing, speed and a dedicated Audio tool for keeping or muting original sound
 - Looks and tone adjustment
 - Subtitle panel
 - Undo/redo
-- Save copy or replace
+- Save copy without changing the original
 - Device-aware output estimate
 - Cancellation and explicit failure reporting
 
@@ -25,9 +24,9 @@ retain one uninterrupted pointer gesture.
 
 ## Export safety
 
-Exports render to an app-controlled destination, report progress, support cancellation, and validate
-the output before MediaStore publication or source replacement. Replace does not discard the original
-merely because rendering started.
+Exports render to an app-controlled destination and show progress. Before publishing a public copy,
+Vault Gallery checks that video dimensions can be read and that the staged bytes match the rendered
+file. The source is not overwritten. Cancellation during rendering leaves the original unchanged.
 
 Secure outputs remain inside Secure Gallery unless the user explicitly exports them through an
 authenticated flow.

@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
@@ -117,8 +118,64 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
-internal enum class CreationType(val title: String) { GIF("GIF"), COLLAGE("Collage"), MOVIE("Movie") }
+internal enum class CreationType(val title: String, val selectionLimit: Int) {
+    GIF("GIF", 16), COLLAGE("Collage", 9), MOVIE("Movie", 16)
+}
 internal data class CreativeRequest(val type: CreationType, val media: List<GalleryMedia>)
+
+@Composable
+internal fun <T, K : Any> CreationItemsPicker(
+    type: CreationType,
+    candidates: List<T>,
+    itemKey: (T) -> K,
+    onCancel: () -> Unit,
+    onDone: (List<T>) -> Unit,
+    tile: @Composable (T, Boolean, () -> Unit) -> Unit,
+) {
+    val itemsByKey = remember(candidates) { candidates.associateBy(itemKey) }
+    var selection by remember(type, candidates) { mutableStateOf(emptyList<K>()) }
+    Column(Modifier.fillMaxSize().background(VaultBackground).statusBarsPadding().navigationBarsPadding()) {
+        Row(
+            Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                if (selection.isEmpty()) "Select items" else "${selection.size} selected",
+                style = MaterialTheme.typography.headlineSmall,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onCancel) { Text("Cancel") }
+        }
+        if (itemsByKey.isEmpty()) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                Text("No items available", color = VaultSecondary)
+            }
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(4),
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                items(itemsByKey.values.toList(), key = itemKey) { item ->
+                    val id = itemKey(item)
+                    val checked = id in selection
+                    tile(item, checked) {
+                        if (checked) selection = selection - id
+                        else if (selection.size < type.selectionLimit) selection = selection + id
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Choose up to ${type.selectionLimit} for ${type.title.lowercase()}", Modifier.weight(1f), color = VaultSecondary)
+            TextButton(enabled = selection.isNotEmpty(), onClick = { onDone(selection.mapNotNull(itemsByKey::get)) }) {
+                Text("Done")
+            }
+        }
+    }
+}
+
 internal enum class MovieRatio(val label: String, val widthScale: Int, val heightScale: Int) {
     SQUARE("1:1", 1, 1), LANDSCAPE("16:9", 16, 9), PORTRAIT("9:16", 9, 16)
 }
@@ -455,7 +512,7 @@ internal fun CreativeStudioScreen(request: CreativeRequest, onBack: () -> Unit, 
     var progress by remember { mutableFloatStateOf(0f) }
     var creationJob by remember { mutableStateOf<Job?>(null) }
     val candidates = remember(request) { request.media.distinctBy { it.id } }
-    var selectedIds by remember(request) { mutableStateOf(candidates.take(if (request.type == CreationType.COLLAGE) 4 else 8).map { it.id }) }
+    var selectedIds by remember(request) { mutableStateOf(candidates.map { it.id }) }
     var collageOptions by remember(request) { mutableStateOf(CollageOptions()) }
     var gifSize by remember(request) { androidx.compose.runtime.mutableIntStateOf(480) }
     var gifDelayMs by remember(request) { androidx.compose.runtime.mutableIntStateOf(750) }
@@ -527,7 +584,7 @@ internal fun CreativeStudioScreen(request: CreativeRequest, onBack: () -> Unit, 
             movieOptions = movieOptions.copy(backgroundAudioUri = uri, backgroundAudioName = name)
         }
     }
-    val limit = if (request.type == CreationType.COLLAGE) 9 else 16
+    val limit = request.type.selectionLimit
     val usable = remember(candidates, selectedIds, limit) { selectedIds.take(limit).mapNotNull { id -> candidates.firstOrNull { it.id == id } } }
     Column(Modifier.fillMaxSize().background(VaultBackground).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(72.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -544,7 +601,13 @@ internal fun CreativeStudioScreen(request: CreativeRequest, onBack: () -> Unit, 
                 val backgroundModifier = if (collageOptions.gradientBackground) {
                     Modifier.background(Brush.linearGradient(listOf(ComposeColor(collageOptions.background), ComposeColor(collageOptions.backgroundEnd))))
                 } else Modifier.background(ComposeColor(collageOptions.background))
-                BoxWithConstraints(Modifier.fillMaxWidth().height(190.dp).clip(RoundedCornerShape(12.dp)).then(backgroundModifier)) {
+                BoxWithConstraints(
+                    Modifier.align(Alignment.CenterHorizontally)
+                        .heightIn(max = 190.dp)
+                        .aspectRatio(collageOptions.outputWidth.toFloat() / collageOptions.outputHeight)
+                        .clip(RoundedCornerShape(12.dp))
+                        .then(backgroundModifier),
+                ) {
                     if (collageOptions.photoBackground) {
                         AsyncImage(
                             usable.first().uri,
@@ -1161,7 +1224,10 @@ internal suspend fun encodeMixedMovie(
             null
         }
     }
-    require(runtime.isNotEmpty()) { "No movie frames could be decoded" }
+    if (runtime.size != sources.size || runtime.isEmpty()) {
+        runtime.forEach { it.retriever?.release() }
+        error("At least one selected item could not be added to the movie. Check the selection and try again.")
+    }
     val transitionFrames = if (options.transition == MovieTransition.CROSSFADE) (fps / 2).coerceAtLeast(1) else 0
     val totalFrames = runtime.sumOf { it.frameCount } + transitionFrames * (runtime.size - 1).coerceAtLeast(0)
 

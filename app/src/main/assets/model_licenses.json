@@ -20,9 +20,9 @@
       "sha256": "38431bc66b883404e8397f74c3579404315b9b52b04a46c6346fe906a7309b03",
       "source": "https://storage.googleapis.com/mediapipe-models/interactive_segmenter_v2/magic_touch/int8/1/interactive_segmentation.task",
       "runtime_code_license": "Apache-2.0",
-      "weights_license": "NOT_EXPLICITLY_VERIFIED",
-      "distribution_status": "REVIEW_REQUIRED",
-      "notes": "The MediaPipe source/runtime is Apache-2.0, but that alone does not prove the separately downloaded model weights use the same licence. Do not claim commercial clearance until an authoritative weight licence is archived."
+      "weights_license": "Apache-2.0",
+      "distribution_status": "BUNDLED",
+      "notes": "The MediaPipe team confirmed this exact model SHA-256 and its pretrained weights are Apache-2.0; redistribution is permitted with the standard license and attribution/NOTICE. See https://github.com/google-ai-edge/mediapipe/issues/6400."
     },
     {
       "id": "mlkit-selfie-segmentation",

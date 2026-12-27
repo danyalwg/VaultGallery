@@ -98,6 +98,7 @@ internal data class EditableVectorLayer(
 
 @Composable
 internal fun VectorLayerEditor(source: Bitmap, onCancel: () -> Unit, onDone: (Bitmap) -> Unit) {
+    val display = rememberPhotoDisplay(source)
     BackHandler(onBack = onCancel)
     var layers by remember { mutableStateOf<List<EditableVectorLayer>>(emptyList()) }
     var selectedId by remember { mutableStateOf<String?>(null) }
@@ -228,7 +229,7 @@ internal fun VectorLayerEditor(source: Bitmap, onCancel: () -> Unit, onDone: (Bi
             ) {
                 drawIntoCanvas { canvas ->
                     val target = fitRect(source.width, source.height, size.width, size.height)
-                    canvas.nativeCanvas.drawBitmap(source, null, target, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                    display?.let { canvas.nativeCanvas.drawBitmap(it, null, target, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)) }
                     canvas.nativeCanvas.save()
                     canvas.nativeCanvas.translate(target.left, target.top)
                     layers.forEach { drawVectorLayer(canvas.nativeCanvas, it, target.width(), target.height(), selected = it.id == selectedId) }

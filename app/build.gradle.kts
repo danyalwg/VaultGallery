@@ -21,7 +21,7 @@ android {
         targetSdk = 35
         // Version 1 is the first and only public release. Keep the monotonically increasing
         // internal code so existing evaluation installs can upgrade without uninstalling.
-        versionCode = 66
+        versionCode = 70
         versionName = "1.0.0"
 
         // Vault Gallery is deliberately distributed only to modern flagship phones. Shipping
@@ -36,7 +36,7 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = ".debug"
+            applicationIdSuffix = if (providers.gradleProperty("isolatedGalleryQa").orNull == "true") ".debug.qa" else ".debug"
             versionNameSuffix = "-debug"
         }
         release {

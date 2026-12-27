@@ -42,3 +42,7 @@ SCREEN_REFERENCE_MAP.md
 captures/
 .DS_Store
 Thumbs.db
+
+# Local QA reports and implementation notes
+/runs/
+/Phases.md

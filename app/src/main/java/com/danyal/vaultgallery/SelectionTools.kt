@@ -58,7 +58,7 @@ internal fun <T, K> CollectionSelectionHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            "${selectedHere.size} selected",
+            if (selectedHere.isEmpty()) "Select items" else "${selectedHere.size} selected",
             style = MaterialTheme.typography.headlineMedium,
             modifier = Modifier.weight(1f),
         )

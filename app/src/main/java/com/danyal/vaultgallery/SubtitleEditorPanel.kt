@@ -100,10 +100,10 @@ internal fun SubtitleEditorPanel(
 @Composable
 private fun SubtitleCueDialog(cue: SubtitleCue, onDismiss: () -> Unit, onSave: (SubtitleCue) -> Unit) {
     var text by remember(cue.id) { mutableStateOf(cue.text) }
-    var start by remember(cue.id) { mutableStateOf("%.3f".format(cue.startMs / 1_000.0)) }
-    var end by remember(cue.id) { mutableStateOf("%.3f".format(cue.endMs / 1_000.0)) }
-    val startMs = (start.toDoubleOrNull()?.times(1_000))?.toLong()
-    val endMs = (end.toDoubleOrNull()?.times(1_000))?.toLong()
+    var start by remember(cue.id) { mutableStateOf("%.3f".format(java.util.Locale.ROOT, cue.startMs / 1_000.0)) }
+    var end by remember(cue.id) { mutableStateOf("%.3f".format(java.util.Locale.ROOT, cue.endMs / 1_000.0)) }
+    val startMs = (start.replace(',', '.').toDoubleOrNull()?.times(1_000))?.let { kotlin.math.round(it).toLong() }
+    val endMs = (end.replace(',', '.').toDoubleOrNull()?.times(1_000))?.let { kotlin.math.round(it).toLong() }
     val valid = text.isNotBlank() && startMs != null && endMs != null && startMs >= 0 && endMs > startMs
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -112,8 +112,8 @@ private fun SubtitleCueDialog(cue: SubtitleCue, onDismiss: () -> Unit, onSave: (
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(text, { text = it.take(500) }, label = { Text("Text") }, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(start, { start = it.filter { ch -> ch.isDigit() || ch == '.' } }, label = { Text("Start seconds") }, modifier = Modifier.weight(1f))
-                    OutlinedTextField(end, { end = it.filter { ch -> ch.isDigit() || ch == '.' } }, label = { Text("End seconds") }, modifier = Modifier.weight(1f))
+                    OutlinedTextField(start, { start = it.filter { ch -> ch.isDigit() || ch == '.' || ch == ',' } }, label = { Text("Start seconds") }, modifier = Modifier.weight(1f))
+                    OutlinedTextField(end, { end = it.filter { ch -> ch.isDigit() || ch == '.' || ch == ',' } }, label = { Text("End seconds") }, modifier = Modifier.weight(1f))
                 }
             }
         },

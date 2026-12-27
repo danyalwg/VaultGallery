@@ -10,6 +10,14 @@ system container and does not claim protection from a rooted or compromised oper
 - Unlock submits automatically after the correct fourth digit.
 - Native Android biometric prompt when enabled.
 - PIN remains the recovery credential for biometric convenience unlock.
+- If the device wrapping key is missing but the persistent recovery header is intact, the
+  existing vault PIN can still unlock the vault. Re-enroll biometrics if Android no longer has
+  its biometric key. Do not reset the vault to resolve an unlock error.
+- If the PIN is accepted but the main encrypted catalog cannot open, Secure Gallery can use its
+  authenticated catalog snapshot to build a separate encrypted catalog. It leaves the old catalog,
+  recovery header and media in place. If neither catalog can be read, an accepted PIN can list
+  existing Locked only files under **Recovered media**, with generated names. It never tries that
+  fallback for a vault containing encrypted payloads.
 - Explicit lock and configurable background timeout.
 - Unlock policy can permit biometric/PIN, prefer biometric, or require PIN.
 
@@ -44,6 +52,15 @@ mandatory.
 Imports and exports use durable background operations. Album names are retained automatically;
 same-name destinations merge and missing destinations are created. Move deletes the source only after
 the destination is committed and verified.
+
+## Editing and deletion
+
+- Editors save a separate copy in the source album and storage mode. They do not overwrite or
+  remove the original and do not close on an ordinary save error.
+- Secure editing sessions do not save drafts to the public gallery's draft store. Unsaved secure
+  edits do not survive closing the editing session.
+- Browsing does not permanently purge the Secure Recycle bin. Items stay recoverable until the
+  user explicitly deletes them or empties the bin.
 
 ## External applications
 

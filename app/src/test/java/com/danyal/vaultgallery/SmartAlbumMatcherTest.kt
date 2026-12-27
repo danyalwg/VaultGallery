@@ -31,6 +31,12 @@ class SmartAlbumMatcherTest {
         assertFalse(SmartAlbumMatcher.matches(video.copy(dateTakenMs = now - 8L * 86_400_000L), rule, now))
     }
 
+    @Test fun photoRuleIgnoresHiddenVideoDuration() {
+        val rule = SmartAlbumRule(name = "Photos", mediaType = SmartMediaType.PHOTOS, minimumDurationSeconds = 60)
+        assertTrue(SmartAlbumMatcher.matches(video.copy(kind = MediaKind.IMAGE, durationMs = 0), rule, now))
+        assertFalse(SmartAlbumMatcher.matches(video, rule, now))
+    }
+
     @Test fun indexedTextRequiresIndexHit() {
         val rule = SmartAlbumRule(name = "Receipts", indexedText = "receipt")
         assertFalse(SmartAlbumMatcher.matches(video, rule, now, emptySet()))

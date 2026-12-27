@@ -1,7 +1,6 @@
 package com.danyal.vaultgallery.data
 
 import android.Manifest
-import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
@@ -14,6 +13,26 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 class MediaStoreRepository(private val context: Context) {
+    /** Null means a complete, reliable provider revision could not be obtained. */
+    suspend fun visibleLibraryRevision(): Map<String, Pair<String, Long>>? = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < 30 || !hasFullAccess()) return@withContext null
+        try {
+            val volumes = MediaStore.getExternalVolumeNames(context)
+            if (volumes.isEmpty()) null else volumes.associateWith { volume ->
+                MediaStore.getVersion(context, volume) to MediaStore.getGeneration(context, volume)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun hasFullAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= 33) {
+            listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO).all {
+                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+            }
+        } else hasAnyAccess()
+
     fun hasAnyAccess(): Boolean {
         return when {
             Build.VERSION.SDK_INT >= 34 -> listOf(
@@ -32,15 +51,20 @@ class MediaStoreRepository(private val context: Context) {
         }
     }
 
-    suspend fun loadMedia(includeTrashed: Boolean = false): List<GalleryMedia> = withContext(Dispatchers.IO) {
+    suspend fun loadMedia(): List<GalleryMedia> = loadCollection(trashed = false)
+
+    suspend fun loadTrash(): List<GalleryMedia> =
+        if (Build.VERSION.SDK_INT >= 30) loadCollection(trashed = true) else emptyList()
+
+    private suspend fun loadCollection(trashed: Boolean): List<GalleryMedia> = withContext(Dispatchers.IO) {
         if (!hasAnyAccess()) return@withContext emptyList()
         buildList {
-            addAll(queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaKind.IMAGE, includeTrashed))
-            addAll(queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, MediaKind.VIDEO, includeTrashed))
+            addAll(queryCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, MediaKind.IMAGE, trashed))
+            addAll(queryCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, MediaKind.VIDEO, trashed))
         }.sortedWith(compareByDescending<GalleryMedia> { it.dateTakenMs }.thenByDescending { it.id })
     }
 
-    private fun queryCollection(collection: Uri, kind: MediaKind, includeTrashed: Boolean): List<GalleryMedia> {
+    private fun queryCollection(collection: Uri, kind: MediaKind, trashed: Boolean): List<GalleryMedia> {
         val projection = buildList {
             add(MediaStore.MediaColumns._ID)
             add(MediaStore.MediaColumns.DISPLAY_NAME)
@@ -59,23 +83,20 @@ class MediaStoreRepository(private val context: Context) {
                 add(MediaStore.MediaColumns.IS_TRASHED)
             }
         }.toTypedArray()
-        val selection = if (Build.VERSION.SDK_INT >= 30 && !includeTrashed) "${MediaStore.MediaColumns.IS_TRASHED}=0" else null
-        val sortOrder = "${MediaStore.Images.ImageColumns.DATE_TAKEN} DESC, ${MediaStore.MediaColumns.DATE_ADDED} DESC"
-        val cursorResult = if (Build.VERSION.SDK_INT >= 30 && includeTrashed) {
+        val cursorResult = if (Build.VERSION.SDK_INT >= 30) {
             context.contentResolver.query(
                 collection,
                 projection,
                 Bundle().apply {
-                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sortOrder)
-                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                    putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, if (trashed) MediaStore.MATCH_ONLY else MediaStore.MATCH_EXCLUDE)
                 },
                 null,
             )
         } else {
-            context.contentResolver.query(collection, projection, selection, null, sortOrder)
+            context.contentResolver.query(collection, projection, null, null, null)
         }
         val result = ArrayList<GalleryMedia>()
-        cursorResult?.use { cursor ->
+        checkNotNull(cursorResult) { "Android could not read the media library" }.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
             val mimeColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)

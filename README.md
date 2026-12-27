@@ -71,17 +71,27 @@ There is one public product identity and one release line: **Version 1**.
 ### Pictures timeline
 
 - Groups photos and videos by date without converting the library into a file-manager screen.
+  The timeline uses the device's local calendar and keeps matching dates from different years
+  in separate sections.
 - Supports 3 through 12 columns with continuous pinch feedback and anchored reflow.
 - Keeps the media beneath the pinch visually stable while neighboring items rearrange.
 - Allows long-press-and-drag range selection, including reverse selection and edge scrolling.
 - Filters by media type, favourites, album, virtual collection and indexed search result.
-- Remembers the chosen grid density and last useful gallery destination.
+- Remembers grid density, sort preferences, and the last main tab. An open album or viewer stays
+  in the live session; a fresh Gallery launch starts at the main tab.
 - Uses MediaStore as the public-library source of truth instead of inventing a shadow copy.
+- Loads the public library independently of the recycle bin and the background search index.
+  On supported Android versions with full media access, returning to the app can reuse the
+  current library if the system media catalog hasn't changed. Album and chat grouping run when
+  an album view or a selection needs them.
 
 ### Albums
 
 - Pins navigation-sensitive albums such as Camera ahead of ordinary alphabetical results.
 - Supports physical albums, merged same-name albums, smart albums and user album groups.
+- Add is available for a single physical destination in Pictures, DCIM or Movies. For
+  merged albums and conversations, use Copy or Move and check the folder path shown
+  under the destination. New public albums are created under Pictures.
 - Switches between album grid and album list through semantic pinch zoom.
 - Allows whole-album selection and routes album operations as albums, not as an unexplained list of
   individual files.
@@ -140,7 +150,9 @@ from the main thread.
 - Reorderable vector layers with visibility, locking, opacity and blend modes
 - JPEG, PNG, WebP, HEIC and AVIF export when supported by the device
 - RAW preview ingestion, color-space-aware buffers and Ultra HDR gain-map preservation paths
-- Save copy and replace flows that refresh MediaStore accurately
+- Bounded screen previews for large photos; the original pixel dimensions are retained for
+  rendering and export unless a crop, resize, or other dimensional edit changes them.
+- Save a separate edited copy without overwriting the source
 - Undo/redo for supported operations
 - Press-and-hold before/after comparison in AI-assisted tools
 
@@ -154,7 +166,7 @@ from the main thread.
 - Looks and tone controls
 - Subtitle panel and configurable composition metadata
 - Undo/redo
-- Save copy or replace source
+- Save a separate edited video, with byte verification before publication
 - Device-aware output estimates
 - Cancellation and explicit failure reporting instead of a silent partial file
 
@@ -203,7 +215,8 @@ surfaces those boundaries instead of pretending every result is generative perfe
 | Slideshow | Ordered media playback with gallery-native navigation |
 | Album | Existing destination, create-or-merge destination and predictable folder naming |
 
-Create actions are available from relevant collections and album contexts. Secure creation keeps
+Create actions from a gallery or album ask you to choose the items before opening the editor.
+An explicit selection within the tool's limit goes straight to the editor. Secure creation keeps
 intermediate media within authenticated application flows and reports cancellable progress.
 
 ### Search and organization
@@ -230,6 +243,12 @@ virtual organization when a compatible local backup and user-supplied backup key
 - The user can switch back to the original WhatsApp folder organization.
 - The gallery never reorganizes or renames WhatsApp’s owned files merely to change presentation.
 - When message-to-file matching is unavailable, the app falls back to the original folders.
+- While the gallery is open, new or changed MediaStore items refresh the virtual albums automatically.
+  An open conversation follows the updated album. Media absent from the existing chat map remains
+  unassigned until the map is updated; the gallery cannot infer a sender from a filename alone.
+- WorkManager also refreshes the rebuildable album cache in the background, approximately hourly.
+  Android may delay background work. This refresh uses the existing chat map; it does not create a
+  new map from a newer backup.
 
 ## Secure Gallery
 
@@ -269,7 +288,7 @@ it must not destroy the only verified copy before the destination is complete.
 
 - Copy or true move in either direction
 - Individual media, groups and whole albums
-- Source album name preserved automatically
+- When exporting from Secure Gallery, choose original folders, an existing destination or a new folder. Cancel exits without starting the transfer.
 - Same-name destinations merged automatically
 - New destination folders created when necessary
 - Source deletion only after destination bytes and metadata are verified
@@ -281,10 +300,21 @@ it must not destroy the only verified copy before the destination is complete.
 
 ### Data survival
 
+If Secure Gallery accepts the PIN but cannot read the main encrypted catalog, it can rebuild a
+separate catalog from an authenticated snapshot without deleting your media. If the snapshot
+cannot be verified, an accepted PIN can open an entirely Locked only vault under **Recovered
+media** with generated names; encrypted vaults stop instead. Do not reset or uninstall while
+trying to recover a vault.
+
 Secure media is stored in a user-owned persistent area under
 `Documents/VaultGallery/SecureVault`, so uninstalling the APK does not intentionally delete the media
 payload. Application preferences and allow-lists can still be removed by uninstall, which is why
 recovery material and an independent backup remain essential.
+
+If existing vault files cannot be indexed or opened safely, Secure Gallery shows a recovery
+screen rather than offering to initialize a new vault or displaying an empty library.
+Backup restore checks the complete authenticated stream before publishing recovered media and
+keeps existing vault items separate from restored items.
 
 Read the complete documents:
 
@@ -349,6 +379,8 @@ Vault Gallery is local-first:
 - Public browsing reads user-authorized MediaStore content.
 - OCR, segmentation, similarity and content-aware fill run on the device.
 - The app does not upload the library by default.
+- Locations asks before loading OpenFreeMap tiles in either gallery. The provider can
+  infer the area viewed from tile requests. Offline map downloads persist after locking.
 - Secure metadata is not intentionally written into the public media index.
 - Sharing private content is explicit and uses narrow, temporary URI grants.
 
@@ -455,6 +487,22 @@ Compile connected tests:
 ```bash
 ./gradlew :app:assembleDebugAndroidTest
 ```
+
+To exercise Secure Gallery navigation with synthetic media, use a disposable debug package.
+This uses a separate app ID and an internal test vault. Never import personal files into this
+package. Leave the device unlocked. Rebuild without the property before distributing an APK:
+the build output filenames are shared.
+
+```bash
+./gradlew -PisolatedGalleryQa=true :app:installDebug :app:installDebugAndroidTest
+adb shell am instrument -w -e class com.danyal.vaultgallery.IsolatedGalleryInteractionTest,com.danyal.vaultgallery.MediaTransferInstrumentedTest#crossGalleryWorkerRoundTrip \
+  com.danyal.vaultgallery.debug.qa.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+The worker test creates temporary PNGs in Pictures, checks copy and move in both
+storage modes, and removes its fixtures. Run the separate recycle-bin visibility
+test on the normal debug package with media access; the isolated package does not
+need access to the user's library.
 
 Run the system-integration test on a connected device:
 

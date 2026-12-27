@@ -4,7 +4,7 @@ Vault Gallery is local-first. Browsing public media requires no account. Secure 
 
 ## Data use
 
-Public access is limited to media categories the user grants. Secure imports are deliberate copy/move actions into app-private encrypted storage. OCR/labels/people/place analysis is on-device and separately controllable; derived data can be deleted and rebuilt. Location is not reverse-geocoded remotely without explicit consent.
+Secure imports are deliberate copy/move actions. The persistent vault supports both encrypted and locked-only media. Locked-only files are not encrypted: a file manager with sufficient storage access can read them outside the gallery. OCR/labels/people/place analysis is on-device and separately controllable; derived data can be deleted and rebuilt. Location is not reverse-geocoded remotely without explicit consent.
 
 ## Sharing and export
 

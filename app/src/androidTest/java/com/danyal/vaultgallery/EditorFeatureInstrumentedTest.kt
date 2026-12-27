@@ -230,6 +230,7 @@ class EditorFeatureInstrumentedTest {
                 }
             }
             resolver.update(sourceUri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            val original = checkNotNull(resolver.openInputStream(sourceUri)).use(::editedMediaDigest)
             outputUri = saveEditedBitmap(
                 context,
                 bitmap,
@@ -262,7 +263,7 @@ class EditorFeatureInstrumentedTest {
                 assertNotNull(exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
                 assertNotNull(exif.latLong)
             }
-            assertFalse(canSafelyOverwritePhoto("image/heic"))
+            assertTrue(original.contentEquals(checkNotNull(resolver.openInputStream(sourceUri)).use(::editedMediaDigest)))
         } finally {
             outputUri?.let { resolver.delete(it, null, null) }
             resolver.delete(sourceUri, null, null)

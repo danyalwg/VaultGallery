@@ -63,7 +63,7 @@ private data class LocatedItem<T>(val value: T, val id: String, val name: String
 internal fun GalleryLocationsMapScreen(
     media: List<GalleryMedia>,
     onBack: () -> Unit,
-    onOpen: (GalleryMedia) -> Unit,
+    onOpen: (GalleryMedia, List<GalleryMedia>) -> Unit,
 ) {
     val context = LocalContext.current
     val located by produceState<List<LocatedItem<GalleryMedia>>?>(initialValue = null, media) {
@@ -87,7 +87,7 @@ internal fun GalleryLocationsMapScreen(
     Column(Modifier.fillMaxSize()) {
         GalleryToolbar("Locations", onBack)
         Text(
-            "Photo locations stay on this device. Pinch and pan the map, filter by year, or save the visible area for offline browsing.",
+            "Filter photos by year, or save the visible map area for offline browsing.",
             color = VaultSecondary,
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp),
         )
@@ -107,7 +107,7 @@ internal fun GalleryLocationsMapScreen(
                     points = visible,
                     offlineStatus = offlineStatus,
                     onOfflineStatus = { offlineStatus = it },
-                    onOpen = onOpen,
+                    onOpen = { onOpen(it, visible.map(LocatedItem<GalleryMedia>::value)) },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -134,7 +134,7 @@ internal fun SecureLocationsMapScreen(
     val years = remember(located) { located.map { it.year }.distinct().sortedDescending() }
     Column(Modifier.fillMaxSize()) {
         GalleryToolbar("Secure locations", onBack)
-        Text("Coordinates remain inside Secure Gallery. Map tiles are downloaded only when this screen is open or you explicitly save an offline area.", color = VaultSecondary, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
+        Text("Photo markers are drawn on this device. Offline map downloads remain on the device after locking.", color = VaultSecondary, modifier = Modifier.padding(horizontal = 18.dp, vertical = 8.dp))
         if (located.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No secure photos with location data") }
         } else {
@@ -163,6 +163,15 @@ private fun <T> GalleryMap(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    var allowed by remember { mutableStateOf(false) }
+    if (!allowed) {
+        Column(modifier.padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("OpenFreeMap supplies the map. Loading tiles can reveal the approximate areas you view to the provider. Photos are not sent.")
+            Button(onClick = { allowed = true }, modifier = Modifier.padding(top = 16.dp)) { Text("Load map") }
+        }
+        return
+    }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     var map by remember { mutableStateOf<MapLibreMap?>(null) }
     var mapView by remember { mutableStateOf<MapView?>(null) }
     val markerGroups = remember { linkedMapOf<Long, List<LocatedItem<T>>>() }
@@ -193,8 +202,6 @@ private fun <T> GalleryMap(
                 MapView(viewContext).also { view ->
                     mapView = view
                     view.onCreate(Bundle())
-                    view.onStart()
-                    view.onResume()
                     view.getMapAsync { ready ->
                         map = ready
                         ready.uiSettings.isCompassEnabled = true
@@ -260,11 +267,21 @@ private fun <T> GalleryMap(
     }
 
     LaunchedEffect(points, map) { map?.let { if (it.style != null) renderClusters(it, points) } }
-    DisposableEffect(mapView) {
-        onDispose {
-            mapView?.onPause()
-            mapView?.onStop()
-            mapView?.onDestroy()
+    mapView?.let { view ->
+        DisposableEffect(view, lifecycle) {
+            val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
+                override fun onStart(owner: androidx.lifecycle.LifecycleOwner) = view.onStart()
+                override fun onResume(owner: androidx.lifecycle.LifecycleOwner) = view.onResume()
+                override fun onPause(owner: androidx.lifecycle.LifecycleOwner) = view.onPause()
+                override fun onStop(owner: androidx.lifecycle.LifecycleOwner) = view.onStop()
+            }
+            lifecycle.addObserver(observer)
+            onDispose {
+                lifecycle.removeObserver(observer)
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) view.onPause()
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) view.onStop()
+            }
         }
+        DisposableEffect(view) { onDispose { view.onDestroy() } }
     }
 }

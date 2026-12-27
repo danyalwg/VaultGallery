@@ -142,7 +142,22 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 internal enum class EditorLaunchMode { STANDARD, AI_ASSIST, DOCUMENT_SCAN }
-internal enum class EditorSaveMode { REPLACE, COPY }
+internal const val PHOTO_DISPLAY_MAX_EDGE = 2048
+
+/** Full-resolution working pixels never go directly to the hardware canvas. */
+@Composable
+internal fun rememberPhotoDisplay(source: Bitmap?, maximumDimension: Int = PHOTO_DISPLAY_MAX_EDGE): Bitmap? {
+    val unscaled = source?.takeIf { maxOf(it.width, it.height) <= maximumDimension }
+    val preview by key(source, maximumDimension) {
+        produceState(unscaled, source, maximumDimension) {
+            if (source != null && unscaled == null) {
+                value = withContext(Dispatchers.Default) { source.scaledEditorPreview(maximumDimension) }
+            }
+        }
+    }
+    return preview
+}
+
 enum class PhotoOutputFormat(val label: String, val extension: String, val mimeType: String) {
     JPEG("JPEG", "jpg", "image/jpeg"),
     PNG("PNG", "png", "image/png"),
@@ -327,6 +342,16 @@ internal fun renderPhotoColorMatrix(source: Bitmap, matrix: AndroidColorMatrix):
         )
     }
 
+internal fun renderPhotoWithOverlay(source: Bitmap, matrix: AndroidColorMatrix, overlay: Bitmap?): Bitmap =
+    renderPhotoColorMatrix(source, matrix).also { output ->
+        if (overlay != null) {
+            Canvas(output).drawBitmap(
+                overlay, null, RectF(0f, 0f, output.width.toFloat(), output.height.toFloat()),
+                Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            )
+        }
+    }
+
 internal fun renderPhotoAdjustment(source: Bitmap, operation: PhotoOperation.Adjustment): Bitmap {
     val matrix = AndroidColorMatrix().apply {
         editorFilters.firstOrNull { it.label == operation.filter }?.matrix?.let(::set)
@@ -363,11 +388,11 @@ internal fun PhotoEditorScreen(
     onBack: () -> Unit,
     launchMode: EditorLaunchMode = EditorLaunchMode.STANDARD,
     projectSource: String = title,
-    onSave: (Bitmap, EditorSaveMode, PhotoExportOptions?) -> Unit,
+    onSave: (Bitmap, PhotoExportOptions?) -> Unit,
 ) {
     if (launchMode == EditorLaunchMode.DOCUMENT_SCAN) {
         DocumentScanEditor(title = title, bitmap = bitmap, saving = saving, onBack = onBack) {
-            onSave(it, EditorSaveMode.COPY, null)
+            onSave(it, null)
         }
         return
     }
@@ -379,6 +404,8 @@ internal fun PhotoEditorScreen(
     var projectId by remember(projectSource) { mutableStateOf(java.util.UUID.randomUUID().toString()) }
     var projectLoaded by remember(projectSource) { mutableStateOf(false) }
     var workingBitmap by remember(bitmap) { mutableStateOf(bitmap) }
+    val displayBitmap = rememberPhotoDisplay(workingBitmap)
+    val originalDisplay = if (workingBitmap === bitmap) displayBitmap else rememberPhotoDisplay(bitmap)
     var editor by remember { mutableStateOf<PhotoEditor?>(null) }
     var editorView by remember { mutableStateOf<PhotoEditorView?>(null) }
     var generation by remember { mutableIntStateOf(0) }
@@ -508,10 +535,10 @@ internal fun PhotoEditorScreen(
         editorView?.source?.colorFilter = ColorMatrixColorFilter(currentAdjustmentMatrix())
     }
 
-    val preserveTransparency = bitmap?.hasAlpha() == true
-    val saveSettings = remember(preserveTransparency) {
+    val saveSettings = remember {
         SaveSettings.Builder()
-            .setTransparencyEnabled(preserveTransparency)
+            // Keep the full annotation coordinate space, including transparent margins.
+            .setTransparencyEnabled(false)
             .setClearViewsEnabled(false)
             .setCompressFormat(Bitmap.CompressFormat.JPEG)
             .setCompressQuality(97)
@@ -520,12 +547,21 @@ internal fun PhotoEditorScreen(
 
     suspend fun renderComposite(active: PhotoEditor): Bitmap {
         val source = workingBitmap ?: error("The photo is unavailable")
-        return if (!active.isUndoAvailable) {
-            withContext(Dispatchers.Default) { renderPhotoColorMatrix(source, currentAdjustmentMatrix()) }
-        } else {
-            // Drawing/text/sticker layers must be composited by PhotoEditor. The previous GPU
-            // filter SurfaceView is no longer used, so this path remains bounded and reliable.
-            withTimeout(45_000L) { active.saveAsBitmap(saveSettings) }
+        val matrix = currentAdjustmentMatrix()
+        val overlay = if (active.isUndoAvailable) {
+            val imageView = checkNotNull(editorView).source
+            val oldVisibility = imageView.visibility
+            try {
+                imageView.visibility = View.INVISIBLE
+                withTimeout(45_000L) { active.saveAsBitmap(saveSettings) }
+            } finally {
+                imageView.visibility = oldVisibility
+            }
+        } else null
+        try {
+            return withContext(Dispatchers.Default) { renderPhotoWithOverlay(source, matrix, overlay) }
+        } finally {
+            overlay?.recycle()
         }
     }
 
@@ -616,6 +652,7 @@ internal fun PhotoEditorScreen(
 
     LaunchedEffect(projectSource) {
         presets = presetStore.list()
+        if (projectSource.startsWith("secure://")) return@LaunchedEffect
         projectStore.loadPhoto(projectSource)?.let { project ->
             projectId = project.id
             project.activeOperations.filterIsInstance<PhotoOperation.Adjustment>().lastOrNull()?.let { operation ->
@@ -1063,6 +1100,7 @@ internal fun PhotoEditorScreen(
         warmth != 0f || exposure != 0f || highlights != 0f || shadows != 0f || tint != 0f || lightBalance != 0f
 
     fun requestClose() {
+        if (saving) return
         if (hasUnsavedChanges()) discardPrompt = true else onBack()
     }
 
@@ -1182,7 +1220,7 @@ internal fun PhotoEditorScreen(
                     scope.launch {
                         processing = true
                         runCatching { renderComposite(active) }
-                            .onSuccess { onSave(it, EditorSaveMode.COPY, null) }
+                            .onSuccess { onSave(it, null) }
                             .onFailure { cropError = it.message ?: "The edited photo could not be saved." }
                         processing = false
                     }
@@ -1192,19 +1230,6 @@ internal fun PhotoEditorScreen(
                     colors = ButtonDefaults.textButtonColors(contentColor = Color.White, disabledContentColor = VaultSecondary),
                     onClick = { exportDialog = true },
                 ) { Text("Export") }
-                TextButton(
-                    enabled = workingBitmap != null && !saving && !processing && !cropReady && hasUnsavedChanges(),
-                    colors = ButtonDefaults.textButtonColors(contentColor = Color.White, disabledContentColor = VaultSecondary),
-                    onClick = {
-                    val active = editor ?: return@TextButton
-                    scope.launch {
-                        processing = true
-                        runCatching { renderComposite(active) }
-                            .onSuccess { onSave(it, EditorSaveMode.REPLACE, null) }
-                            .onFailure { cropError = it.message ?: "The edited photo could not be saved." }
-                        processing = false
-                    }
-                }) { Text("Save") }
             }
         },
         bottomBar = {
@@ -1229,7 +1254,7 @@ internal fun PhotoEditorScreen(
                     EditorTool.FILTERS -> LazyRow(contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                         item { EditorActionButton(Icons.Outlined.Tune, "Presets") { presetDialog = true } }
                         items(editorFilters) { choice ->
-                            PhotoFilterPreview(workingBitmap, choice, selectedFilter == choice) {
+                            PhotoFilterPreview(displayBitmap, choice, selectedFilter == choice) {
                                 if (selectedFilter != choice) {
                                     adjustmentUndoStack = (adjustmentUndoStack + adjustmentState()).takeLast(30)
                                     adjustmentRedoStack = emptyList()
@@ -1418,7 +1443,7 @@ internal fun PhotoEditorScreen(
         },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding).background(Color.Black), contentAlignment = Alignment.Center) {
-            val activeBitmap = workingBitmap
+            val activeBitmap = displayBitmap
             if (activeBitmap == null) {
                 CircularProgressIndicator(color = VaultPrimary)
             } else key(generation, activeBitmap) {
@@ -1437,6 +1462,7 @@ internal fun PhotoEditorScreen(
                                 // photos look subtly stretched in the editor even when the saved
                                 // bitmap retained the expected dimensions.
                                 photoEditorView.source.scaleType = ImageView.ScaleType.FIT_CENTER
+                                photoEditorView.source.contentDescription = "Photo preview"
                                 photoEditorView.source.setImageBitmap(activeBitmap)
                                 applyTune()
                                 editor = PhotoEditor.Builder(viewContext, photoEditorView)
@@ -1488,9 +1514,9 @@ internal fun PhotoEditorScreen(
                         activeBitmap,
                         modifier = Modifier.align(Alignment.TopEnd).padding(top = 12.dp, end = 12.dp),
                     )
-                    if (splitCompareVisible && bitmap != null) {
+                    if (splitCompareVisible && originalDisplay != null) {
                         Image(
-                            bitmap.asImageBitmap(),
+                            originalDisplay.asImageBitmap(),
                             "Original photo on the left side of the comparison",
                             Modifier.fillMaxSize().drawWithContent {
                                 clipRect(right = size.width * splitCompareFraction) { this@drawWithContent.drawContent() }
@@ -1532,8 +1558,8 @@ internal fun PhotoEditorScreen(
                                 })
                             },
                         ) {
-                            if (comparingOriginal && bitmap != null) Image(
-                                bitmap.asImageBitmap(),
+                            if (comparingOriginal && originalDisplay != null) Image(
+                                originalDisplay.asImageBitmap(),
                                 "Original photo",
                                 Modifier.fillMaxSize().background(Color.Black),
                                 contentScale = ContentScale.Fit,
@@ -1608,7 +1634,7 @@ internal fun PhotoEditorScreen(
                 scope.launch {
                     processing = true
                     runCatching { renderComposite(active) }
-                        .onSuccess { discardPrompt = false; onSave(it, EditorSaveMode.COPY, null) }
+                        .onSuccess { discardPrompt = false; onSave(it, null) }
                         .onFailure { cropError = it.message ?: "The edited photo could not be saved." }
                     processing = false
                 }
@@ -1693,7 +1719,7 @@ internal fun PhotoEditorScreen(
                                 Bitmap.createScaledBitmap(composite, (composite.width * outputScale).toInt().coerceAtLeast(1), (composite.height * outputScale).toInt().coerceAtLeast(1), true)
                                     .also { if (it !== composite) composite.recycle() }
                             } else composite
-                        }.onSuccess { onSave(it, EditorSaveMode.COPY, options) }
+                        }.onSuccess { onSave(it, options) }
                             .onFailure { cropError = it.message ?: "The photo could not be exported." }
                         processing = false
                     }
@@ -1710,14 +1736,26 @@ internal fun PhotoEditorScreen(
             onApply = { operation -> applyAdjustmentOperation(operation); presetDialog = false },
             onSave = { preset ->
                 scope.launch {
-                    presetStore.save(preset)
-                    presets = presetStore.list()
+                    try {
+                        presetStore.save(preset)
+                        presets = presetStore.list()
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        android.widget.Toast.makeText(context, "Could not update presets. Your previous file was kept.", android.widget.Toast.LENGTH_LONG).show()
+                    }
                 }
             },
             onDelete = { id ->
                 scope.launch {
-                    presetStore.delete(id)
-                    presets = presetStore.list()
+                    try {
+                        presetStore.delete(id)
+                        presets = presetStore.list()
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        android.widget.Toast.makeText(context, "Could not update presets. Your previous file was kept.", android.widget.Toast.LENGTH_LONG).show()
+                    }
                 }
             },
         )

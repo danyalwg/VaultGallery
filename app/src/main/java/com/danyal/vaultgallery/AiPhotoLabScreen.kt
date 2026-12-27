@@ -396,9 +396,10 @@ internal fun AiPhotoLabScreen(
                             kotlinx.coroutines.delay(140)
                             comparing = true
                         }
-                        tryAwaitRelease()
-                        reveal.cancel()
-                        comparing = false
+                        try { tryAwaitRelease() } finally {
+                            reveal.cancel()
+                            comparing = false
+                        }
                     })
                 },
             contentAlignment = Alignment.Center,
@@ -408,7 +409,9 @@ internal fun AiPhotoLabScreen(
                 selected != null -> previewSource
                 else -> current
             }
-            Image(shown.asImageBitmap(), "AI preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            rememberPhotoDisplay(shown)?.let {
+                Image(it.asImageBitmap(), "AI preview", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            }
             if (!comparing && selected != null) candidate.bitmap?.let { effectPreview ->
                 Image(
                     effectPreview.asImageBitmap(),

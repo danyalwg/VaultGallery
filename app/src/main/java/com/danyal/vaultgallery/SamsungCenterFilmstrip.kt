@@ -3,6 +3,7 @@ package com.danyal.vaultgallery
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -39,19 +40,27 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -100,14 +109,39 @@ internal fun <T> SamsungCenterFilmstrip(
         }
     }
     var widthPx by remember { mutableFloatStateOf(1f) }
+    var positioned by remember { mutableStateOf(false) }
     var pointerDown by remember { mutableStateOf(false) }
     var stripGesture by remember { mutableStateOf(false) }
     var scrubKey by remember { mutableStateOf<Any?>(null) }
+    var dragVideoKey by remember { mutableStateOf<Any?>(null) }
+    var dragStartEdge by remember { mutableStateOf(0) }
+    val latestCurrentKey by rememberUpdatedState(currentKey)
     var reportedKey by remember { mutableStateOf(currentKey) }
     var wasMoving by remember { mutableStateOf(false) }
     var liveVideoPositionMs by remember(currentKey) { mutableLongStateOf(0L) }
     var liveVideoPlaying by remember(currentKey) { mutableStateOf(false) }
     val halfScreen = with(density) { (widthPx / 2f).toDp() }
+
+    // A drag that starts on an expanded video owns that video until the finger lifts.
+    // Do not let a little extra travel at either end select the adjacent media.
+    val videoEdgeGuard = remember(state) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val videoKey = dragVideoKey ?: return Offset.Zero
+                if (source != NestedScrollSource.UserInput || available.x == 0f) return Offset.Zero
+                val layout = state.layoutInfo
+                val item = layout.visibleItemsInfo.firstOrNull { it.key == videoKey } ?: return Offset(available.x, 0f)
+                val centre = (layout.viewportStartOffset + layout.viewportEndOffset) / 2f
+                val left = (centre - item.offset - 1f).coerceAtLeast(0f)
+                val right = (item.offset + item.size - centre - 1f).coerceAtLeast(0f)
+                // A new outward swipe from an endpoint can still navigate to the neighbour.
+                if ((dragStartEdge == -1 && available.x > 0f) ||
+                    (dragStartEdge == 1 && available.x < 0f)) return Offset.Zero
+                val allowed = available.x.coerceIn(-right, left)
+                return Offset(available.x - allowed, 0f)
+            }
+        }
+    }
 
     fun compactWidth(item: T, selected: Boolean): Dp {
         // Preserve enough of the source aspect ratio to distinguish portrait, square and
@@ -166,17 +200,23 @@ internal fun <T> SamsungCenterFilmstrip(
     suspend fun centreItem(index: Int) {
         val candidate = items.getOrNull(index) ?: return
         val offset = with(density) { (itemWidth(candidate).toPx() / 2f).roundToInt() }
-        state.animateScrollToItem(index, offset)
+        if (!positioned) {
+            state.scrollToItem(index, offset)
+            positioned = true
+        } else state.animateScrollToItem(index, offset)
     }
 
     // External navigation (main-viewport swipe, next/previous, or a direct thumbnail tap) must
     // converge on the same strip offset. Never recenter while the strip itself owns the gesture.
-    LaunchedEffect(currentKey, items.size, widthPx, scrubKey, stripGesture) {
+    LaunchedEffect(currentKey, items.size, widthPx, scrubKey, stripGesture, pointerDown) {
         reportedKey = currentKey
-        if (!stripGesture && scrubKey != currentKey) {
+        if (widthPx > 1f && !pointerDown && !stripGesture && scrubKey != currentKey) {
+            if (scrubKey != null) {
+                scrubKey = null
+                return@LaunchedEffect
+            }
             val index = items.indexOfFirst { key(it) == currentKey }
             if (index >= 0) {
-                delay(24)
                 centreItem(index)
             }
         }
@@ -266,20 +306,35 @@ internal fun <T> SamsungCenterFilmstrip(
             // turn a small release velocity into many seconds of unintended travel. Compact
             // media navigation retains normal fling behavior.
             flingBehavior = if (scrubKey != null) directFrameScrub else normalFling,
-            modifier = Modifier.fillMaxSize().pointerInput(items.map(key)) {
+            modifier = Modifier.fillMaxSize().nestedScroll(videoEdgeGuard).pointerInput(items.map(key)) {
                 val slop = 10.dp.toPx()
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     pointerDown = true
-                    var totalX = 0f
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        totalX += change.positionChange().x
-                        if (!stripGesture && abs(totalX) >= slop) stripGesture = true
-                        if (!change.pressed) break
+                    dragVideoKey = scrubKey?.takeIf { it == latestCurrentKey }
+                    val layout = state.layoutInfo
+                    val video = layout.visibleItemsInfo.firstOrNull { it.key == dragVideoKey }
+                    val centre = (layout.viewportStartOffset + layout.viewportEndOffset) / 2f
+                    dragStartEdge = when {
+                        video == null -> 0
+                        centre - video.offset <= 2f -> -1
+                        video.offset + video.size - centre <= 2f -> 1
+                        else -> 0
                     }
-                    pointerDown = false
+                    try {
+                        var totalX = 0f
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            totalX += change.positionChange().x
+                            if (!stripGesture && abs(totalX) >= slop) stripGesture = true
+                            if (!change.pressed) break
+                        }
+                    } finally {
+                        pointerDown = false
+                        dragVideoKey = null
+                        dragStartEdge = 0
+                    }
                 }
             },
             contentPadding = PaddingValues(horizontal = halfScreen),
@@ -290,39 +345,40 @@ internal fun <T> SamsungCenterFilmstrip(
                 val candidateKey = key(candidate)
                 val selected = candidateKey == currentKey
                 val scrubbing = candidateKey == scrubKey && isVideo(candidate)
+                val expandVideo: () -> Unit = {
+                    val duration = durationMs(candidate).coerceAtLeast(1L)
+                    val fraction = (videoPositionMs(candidate).toFloat() / duration).coerceIn(0f, 1f)
+                    scrubKey = candidateKey
+                    onVideoTapped(candidate)
+                    scope.launch {
+                        // Expand around the exact frame already being viewed.
+                        withFrameNanos { }
+                        val layout = state.layoutInfo
+                        val centre = (layout.viewportStartOffset + layout.viewportEndOffset) / 2f
+                        layout.visibleItemsInfo.firstOrNull { it.index == index }?.let { expanded ->
+                            state.scrollBy(expanded.offset + expanded.size * fraction - centre)
+                        }
+                    }
+                }
+                val expand by rememberUpdatedState(expandVideo)
+                val interaction = if (selected && isVideo(candidate)) {
+                    Modifier.semantics {
+                        contentDescription = if (scrubbing) "Video frames" else "Video timeline"
+                        onClick("Show video frames") { expand(); true }
+                        onLongClick("Show video frames") { expand(); true }
+                    }.pointerInput(candidateKey) {
+                        detectTapGestures(onTap = { expand() }, onLongPress = { expand() })
+                    }
+                } else Modifier.clickable {
+                    scrubKey = null
+                    scope.launch { centreItem(index) }
+                    onCurrentChanged(candidate)
+                }
                 Box(
                     Modifier.width(itemWidth(candidate))
                         .height(if (selected || scrubbing) 44.dp else 36.dp)
                         .clip(RoundedCornerShape(2.dp))
-                        .clickable {
-                            if (isVideo(candidate)) {
-                                if (candidateKey != currentKey) {
-                                    // Samsung keeps the strip compact when another video is
-                                    // tapped. It navigates and autoplays that item; only a second
-                                    // tap on the now-current video opens frame-level control.
-                                    scrubKey = null
-                                    scope.launch { centreItem(index) }
-                                    onCurrentChanged(candidate)
-                                } else {
-                                    val duration = durationMs(candidate).coerceAtLeast(1L)
-                                    val fraction = (videoPositionMs(candidate).toFloat() / duration).coerceIn(0f, 1f)
-                                    scrubKey = candidateKey
-                                    onVideoTapped(candidate)
-                                    scope.launch {
-                                        // Expand around the exact frame already being viewed.
-                                        withFrameNanos { }
-                                        val layout = state.layoutInfo
-                                        val centre = (layout.viewportStartOffset + layout.viewportEndOffset) / 2f
-                                        layout.visibleItemsInfo.firstOrNull { it.index == index }?.let { expanded ->
-                                            state.scrollBy(expanded.offset + expanded.size * fraction - centre)
-                                        }
-                                    }
-                                }
-                            } else {
-                                scope.launch { centreItem(index) }
-                                onCurrentChanged(candidate)
-                            }
-                        },
+                        .then(interaction),
                 ) {
                     thumbnail(candidate, Modifier.fillMaxSize())
                     if (scrubbing) {
@@ -350,7 +406,7 @@ internal fun <T> SamsungCenterFilmstrip(
                             val fraction = (liveVideoPositionMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
                             Box(
                                 Modifier.align(Alignment.CenterStart)
-                                    .offset { IntOffset(((63.dp.toPx() - 4.dp.toPx()) * fraction).roundToInt(), 0) }
+                                    .offset { IntOffset(((compactWidth(candidate, true).toPx() - 4.dp.toPx()) * fraction).roundToInt(), 0) }
                                     .fillMaxHeight().width(4.dp)
                                     .background(Color.White),
                             )

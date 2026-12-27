@@ -107,6 +107,33 @@ class VideoEditorInstrumentedTest {
     }
 
     @Test
+    fun publishingAValidCopyPreservesSourceAndRejectsInvalidOutput() {
+        val resolver = context.contentResolver
+        val sourceFile = File(requireNotNull(auditVideo().path))
+        val original = sourceFile.inputStream().use(::editedMediaDigest)
+        val name = "VaultVideoCopyTest-${System.nanoTime()}.mp4"
+        val source = com.danyal.vaultgallery.data.GalleryMedia(
+            id = Long.MIN_VALUE, uri = Uri.fromFile(sourceFile), name = name, mimeType = "video/mp4",
+            kind = com.danyal.vaultgallery.data.MediaKind.VIDEO, width = 0, height = 0, durationMs = 0,
+            sizeBytes = sourceFile.length(), dateTakenMs = 0, bucketId = Long.MIN_VALUE,
+            bucketName = "VaultEditorQa", isFavourite = false, relativePath = "Movies/VaultEditorQa/",
+        )
+        val corrupt = File.createTempFile("video-copy-test-", ".mp4", context.cacheDir)
+        var published: Uri? = null
+        try {
+            corrupt.writeBytes(byteArrayOf(1, 2, 3))
+            assertTrue(runCatching { saveExportedVideoToGallery(context, corrupt, source) }.isFailure)
+            published = saveExportedVideoToGallery(context, sourceFile, source)
+            assertTrue(published != source.uri)
+            assertTrue(original.contentEquals(checkNotNull(resolver.openInputStream(published)).use(::editedMediaDigest)))
+            assertTrue(original.contentEquals(sourceFile.inputStream().use(::editedMediaDigest)))
+        } finally {
+            corrupt.delete()
+            published?.let { resolver.delete(it, null, null) }
+        }
+    }
+
+    @Test
     fun trimAndAudioExport() {
         val (file, result) = export("trim", startMs = 1_000L, endMs = 4_000L)
         assertTrue(result.durationMs in 2_700L..3_300L)

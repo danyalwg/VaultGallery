@@ -229,8 +229,13 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
         val job = runCatching { jobStore.read(jobId) }.getOrElse {
             return@withContext Result.failure(errorData(it.message ?: "Transfer details could not be read"))
         }
+        val checkpoint = runCatching { jobStore.readCheckpoint(job.id) }.getOrElse {
+            return@withContext Result.failure(errorData("Transfer checkpoint is unreadable. Check both folders before retrying."))
+        }
         val title = operationTitle(job.operation)
-        setForeground(foreground(title, "Preparing transfer", 0, true))
+        val initiallyPaused = TransferControl.isPaused(applicationContext, id)
+        setForeground(foreground(title, if (initiallyPaused) "Transfer paused" else "Preparing transfer",
+            0, !initiallyPaused, initiallyPaused))
         var secureKey: ByteArray? = null
         // Public copy/move must never depend on Secure Gallery being configured. Constructing
         // SecureVault eagerly made an ordinary public-folder transfer fail when the user had
@@ -239,7 +244,6 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
         fun secureVault(): SecureVault = vault ?: SecureVault(applicationContext).also { vault = it }
         var total = 1
         val transferStartedAt = SystemClock.elapsedRealtime()
-        val checkpoint = jobStore.readCheckpoint(job.id)
         var completed = checkpoint.completedKeys.size + checkpoint.skips.size
         val failures = checkpoint.failures.toMutableMap()
         val skips = checkpoint.skips.toMutableMap()
@@ -397,7 +401,7 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
                         processItem(itemKey, item?.name ?: "Missing secure item") {
                             item ?: throw IOException("A selected secure item no longer exists")
                             val previous = checkpoint.artifacts[itemKey]?.let(Uri::parse)
-                            val destinationAlbum = job.targetAlbum.ifBlank { item.albumName }
+                            val destinationAlbum = job.targetAlbum.ifBlank { sanitizeAlbumName(item.albumName) }
                             val target = resolvePublicTarget(
                                 PublicMetadata(item.name, item.mimeType, item.dateTakenMs, item.sizeBytes),
                                 destinationAlbum,
@@ -410,7 +414,7 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
                                     key,
                                     applicationContext.contentResolver,
                                     item,
-                                    job.targetAlbum.ifBlank { null },
+                                    destinationAlbum,
                                     { bytes, size ->
                                         checkTransferState()
                                         byteProgress(item.name, bytes, size)
@@ -504,10 +508,10 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
             terminal = true
             Result.failure(errorData(message))
         } finally {
-            TransferControl.clear(applicationContext, id)
             secureKey?.fill(0)
             vault?.closeMetadata()
             if (terminal) {
+                TransferControl.clear(applicationContext, id)
                 TransferReportStore(applicationContext).write(
                     TransferReport(
                         id = job.id,
@@ -587,8 +591,13 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
     ) {
         val resolver = applicationContext.contentResolver
         val metadata = queryMetadata(source)
+        if (previousDestination != null && isCompletedMedia(previousDestination, metadata.size)) {
+            require(MessageDigest.isEqual(uriDigest(source), uriDigest(previousDestination))) {
+                "The previous copy differs from the source. Both were kept for review."
+            }
+            return
+        }
         val target = resolvePublicTarget(metadata, albumName, source, policy)
-        if (previousDestination != null && isCompletedMedia(previousDestination, metadata.size)) return
         previousDestination?.let { resolver.delete(it, null, null) }
         val collection = if (metadata.mime.startsWith("video/")) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val values = ContentValues().apply {
@@ -851,8 +860,8 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
         return PublicMetadata(name, mime, dateTaken, size)
     }
 
-    private fun foreground(title: String, text: String, progress: Int, indeterminate: Boolean): ForegroundInfo {
-        val notification = notification(title, text, progress, indeterminate)
+    private fun foreground(title: String, text: String, progress: Int, indeterminate: Boolean, paused: Boolean): ForegroundInfo {
+        val notification = notification(title, text, progress, indeterminate, paused)
         return if (Build.VERSION.SDK_INT >= 29) ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else ForegroundInfo(notificationId, notification)
     }
@@ -864,6 +873,7 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
             .setContentText(text)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setSubText(if (paused) "Paused at $progress%" else "$progress%")
             .setProgress(100, progress, indeterminate)
@@ -886,9 +896,13 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
 
     private fun awaitTransferControl(title: String, itemName: String, progress: Int, completed: Int, total: Int) {
         var notified = false
+        var lastPublished = 0L
         while (TransferControl.isPaused(applicationContext, id)) {
             checkTransferState()
-            if (!notified) {
+            // WorkManager can post its initial foreground notification after our first update.
+            val now = SystemClock.elapsedRealtime()
+            if (!notified || now - lastPublished >= 5000L) {
+                lastPublished = now
                 notificationManager.notify(
                     notificationId,
                     notification(title, "$itemName • $progress% • $completed of $total", progress, false, paused = true),
@@ -897,6 +911,7 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
             }
             Thread.sleep(200)
         }
+        checkTransferState()
         if (notified) notificationManager.notify(
             notificationId,
             notification(title, "$itemName • $progress% • $completed of $total", progress, false),
@@ -942,7 +957,6 @@ internal class MediaTransferWorker(context: Context, parameters: WorkerParameter
         )
     }
 
-    private fun destinationPath(albumName: String): String = "Pictures/${sanitizeAlbumName(albumName)}/"
     private fun errorData(message: String) = Data.Builder().putString(KEY_MESSAGE, message).build()
     private fun operationTitle(operation: TransferOperation) = when (operation) {
         TransferOperation.COPY_PUBLIC -> "Copying to album"
@@ -1014,13 +1028,7 @@ private class TransferJobStore(context: Context) {
             put("secure_storage_policy", job.secureStoragePolicy)
             put("conflict_policy", job.conflictPolicy)
         }
-        val temp = File(root, "${job.id}.tmp")
-        temp.writeText(json.toString())
-        val destination = file(job.id)
-        if (!temp.renameTo(destination)) {
-            temp.copyTo(destination, overwrite = true)
-            temp.delete()
-        }
+        writeAtomically(file(job.id), json)
     }
 
     fun read(id: String): TransferJob {
@@ -1050,9 +1058,9 @@ private class TransferJobStore(context: Context) {
     fun readCheckpoint(id: String): TransferCheckpoint {
         val source = checkpointFile(id)
         if (!source.exists()) return TransferCheckpoint()
-        return runCatching {
+        return try {
             val json = JSONObject(source.readText())
-            val completed = json.optJSONArray("completed")?.strings().orEmpty().toMutableSet()
+            val completed = json.getJSONArray("completed").strings().toMutableSet()
             val failuresJson = json.optJSONObject("failures")
             val failures = buildMap {
                 failuresJson?.keys()?.forEach { key -> put(key, failuresJson.optString(key)) }
@@ -1074,7 +1082,9 @@ private class TransferJobStore(context: Context) {
                 undoJson?.keys()?.forEach { key -> put(key, undoJson.optString(key)) }
             }.toMutableMap()
             TransferCheckpoint(completed, failures, artifacts, names, skips, undo)
-        }.getOrDefault(TransferCheckpoint())
+        } catch (failure: Exception) {
+            throw IOException("Transfer checkpoint could not be read", failure)
+        }
     }
 
     fun writeCheckpoint(id: String, checkpoint: TransferCheckpoint) {
@@ -1087,11 +1097,18 @@ private class TransferJobStore(context: Context) {
             put("skips", JSONObject(checkpoint.skips))
             put("undo", JSONObject(checkpoint.undo))
         }
-        val temp = File(root, "$id.progress.tmp")
-        temp.writeText(json.toString())
-        val destination = checkpointFile(id)
-        if (!temp.renameTo(destination)) {
-            temp.copyTo(destination, overwrite = true)
+        writeAtomically(checkpointFile(id), json)
+    }
+
+    private fun writeAtomically(destination: File, json: JSONObject) {
+        val temp = File.createTempFile(".${destination.name}-", ".tmp", root)
+        try {
+            temp.outputStream().use {
+                it.write(json.toString().toByteArray(Charsets.UTF_8))
+                it.fd.sync()
+            }
+            android.system.Os.rename(temp.absolutePath, destination.absolutePath)
+        } finally {
             temp.delete()
         }
     }
@@ -1110,6 +1127,19 @@ private data class TransferCheckpoint(
 )
 
 private fun JSONArray.strings(): List<String> = buildList { repeat(length()) { add(getString(it)) } }
+
+internal fun destinationPath(albumName: String): String {
+    if ('/' !in albumName) {
+        val name = sanitizeAlbumName(albumName)
+        require(name != "." && name != "..") { "Choose a valid folder name" }
+        return "Pictures/$name/"
+    }
+    val path = albumName.removeSuffix("/")
+    require(path.substringBefore('/') in setOf("Pictures", "DCIM", "Movies") &&
+        path.split('/').none { it.isBlank() || it == "." || it == ".." || '\\' in it || '\u0000' in it }
+    ) { "Choose a writable Pictures, DCIM or Movies folder" }
+    return "$path/"
+}
 
 internal fun sanitizeAlbumName(name: String): String = name
     .replace(Regex("[\\\\/:*?\"<>|]"), "_")

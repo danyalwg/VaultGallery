@@ -100,9 +100,9 @@ internal class MessagingAlbumRepository(private val context: Context) {
 
     fun indexFile(source: MessagingSource): File = File(indexDirectory, "${source.storageId}.json")
 
-    fun load(media: List<GalleryMedia>): List<MessagingCatalog> {
-        val contactNames = loadContactNames()
-        return MessagingSource.entries.map { source -> loadSource(source, media, contactNames) }
+    fun load(media: List<GalleryMedia>, cached: (MessagingSource) -> MessagingCatalog? = { null }): List<MessagingCatalog> {
+        val contactNames by lazy { loadContactNames() }
+        return MessagingSource.entries.map { source -> cached(source) ?: loadSource(source, media, contactNames) }
     }
 
     private fun loadSource(
@@ -111,7 +111,7 @@ internal class MessagingAlbumRepository(private val context: Context) {
         contactNames: Map<String, String>,
     ): MessagingCatalog {
         val sourceMedia = allMedia.filter { it.messagingSource() == source }
-        val mediaByPath = sourceMedia.associateBy { normalizedMessagingPath(it.relativePath, it.name) }
+        val mediaByPath = sourceMedia.associateBy { normalizedMessagingPath("${it.relativePath.trimEnd('/', '\\')}/${it.name}") }
         val mediaByUniqueName = sourceMedia.groupBy { it.name.lowercase(Locale.ROOT) }
             .mapNotNull { (name, items) -> items.singleOrNull()?.let { name to it } }
             .toMap()
@@ -132,7 +132,7 @@ internal class MessagingAlbumRepository(private val context: Context) {
                 val latestById = LinkedHashMap<Long, GalleryMedia>()
                 for (entryIndex in 0 until entries.length()) {
                     val entry = entries.optJSONObject(entryIndex) ?: continue
-                    val path = entry.optString("path").replace('\\', '/').trimStart('/').lowercase(Locale.ROOT)
+                    val path = normalizedMessagingPath(entry.optString("path"))
                     val original = mediaByPath[path] ?: mediaByUniqueName[path.substringAfterLast('/')] ?: continue
                     val timestamp = entry.optLong("timestampMs", original.dateTakenMs).takeIf { it > 0L } ?: original.dateTakenMs
                     val item = original.copy(dateTakenMs = timestamp)
@@ -239,18 +239,19 @@ internal class MessagingAlbumRepository(private val context: Context) {
             ?: "Contact ending ${digits.takeLast(4).padStart(4, '•')}"
     }
 
-    private fun normalizedMessagingPath(relativePath: String, name: String): String {
-        val full = "${relativePath.trimEnd('/', '\\')}/$name".replace('\\', '/').lowercase(Locale.ROOT)
-        val marker = "/media/"
-        val index = full.lastIndexOf(marker)
-        return if (index >= 0) full.substring(index + 1) else full.trimStart('/')
-    }
-
     private fun negativeStableId(value: String): Long {
         var hash = -0x340d631b7bdddcdbL
         value.forEach { char -> hash = (hash xor char.code.toLong()) * 0x100000001b3L }
         return if (hash == Long.MIN_VALUE) Long.MIN_VALUE + 500 else -kotlin.math.abs(hash)
     }
+}
+
+/** Backup paths and MediaStore paths may have different prefixes before the Media directory. */
+internal fun normalizedMessagingPath(path: String): String {
+    val normalized = path.replace('\\', '/').trimStart('/').lowercase(Locale.ROOT)
+    val marker = "/media/"
+    val index = normalized.lastIndexOf(marker)
+    return if (index >= 0) normalized.substring(index + 1) else normalized
 }
 
 internal fun List<GalleryAlbum>.withNavigationAlbumsFirst(): List<GalleryAlbum> = sortedWith(

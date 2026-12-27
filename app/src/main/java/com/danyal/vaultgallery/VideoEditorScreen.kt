@@ -141,9 +141,11 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-internal enum class VideoEditorSaveMode { REPLACE, COPY }
 private val VideoEditorYellow = Color(0xFFFFD60A)
-private enum class VideoTool(val label: String) { TRIM("Trim"), SPEED("Speed"), LOOK("Filters"), TUNE("Tone"), FRAME("Crop"), CAPTIONS("Captions"), QUALITY("Size") }
+private enum class VideoTool(val label: String) {
+    TRIM("Trim"), FRAME("Transform"), LOOK("Filters"), TUNE("Tone"),
+    AUDIO("Audio"), SPEED("Speed"), CAPTIONS("Captions"), QUALITY("Size"),
+}
 internal enum class VideoLook(val label: String) {
     ORIGINAL("Original"), AUTO("Auto"), VIVID("Vivid"), PUNCH("Punch"), WARM("Warm"), COOL("Cool"),
     MONO("Mono"), INVERT("Negative"), FADE("Fade"), DRAMATIC("Dramatic"), SUNSET("Sunset"), NIGHT("Night")
@@ -226,7 +228,8 @@ internal fun VideoEditorScreen(
     accent: Color = VaultBlue,
     onBack: () -> Unit,
     projectSource: String = source.toString(),
-    onExported: (File, ExportResult, VideoEditorSaveMode) -> Unit,
+    saving: Boolean = false,
+    onExported: (File, ExportResult) -> Unit,
 ) {
     val context = LocalContext.current
     val projectStore = remember(context) { EditProjectStore(context) }
@@ -252,7 +255,6 @@ internal fun VideoEditorScreen(
     var progress by remember { mutableIntStateOf(0) }
     var transformer by remember { mutableStateOf<Transformer?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var requestedSaveMode by remember { mutableStateOf(VideoEditorSaveMode.COPY) }
     var previewPlaying by remember { mutableStateOf(false) }
     var previewPosition by remember { mutableFloatStateOf(0f) }
     var trimDragging by remember { mutableStateOf(false) }
@@ -289,6 +291,7 @@ internal fun VideoEditorScreen(
     }
 
     LaunchedEffect(projectSource) {
+        if (projectSource.startsWith("secure://")) return@LaunchedEffect
         projectStore.loadVideo(projectSource)?.let { project ->
             projectId = project.id
             subtitleCues = project.subtitles
@@ -483,13 +486,12 @@ internal fun VideoEditorScreen(
         onDispose { player.release(); transformer?.cancel() }
     }
 
-    fun exportVideo(mode: VideoEditorSaveMode) {
-        if (exporting) return
+    fun exportVideo() {
+        if (exporting || saving) return
         deviceCapabilities.videoExportIssue(previewInfo.mimeType ?: context.contentResolver.getType(source))?.let { issue ->
             error = issue
             return
         }
-        requestedSaveMode = mode
         val output = File(context.cacheDir, "editor-cache/video-${System.nanoTime()}.mp4").apply { parentFile?.mkdirs(); delete() }
         val clipping = MediaItem.ClippingConfiguration.Builder().setStartPositionMs(trim.start.toLong()).apply {
             if (trim.endInclusive < safeDuration - 50f) setEndPositionMs(trim.endInclusive.toLong())
@@ -509,7 +511,7 @@ internal fun VideoEditorScreen(
                 override fun onCompleted(composition: androidx.media3.transformer.Composition, result: ExportResult) {
                     exporting = false
                     progress = 100
-                    onExported(output, result, requestedSaveMode)
+                    onExported(output, result)
                 }
 
                 override fun onError(composition: androidx.media3.transformer.Composition, result: ExportResult, exception: ExportException) {
@@ -545,6 +547,7 @@ internal fun VideoEditorScreen(
     }
 
     fun requestClose() {
+        if (saving || exporting) return
         if (hasChanges) discardPrompt = true else onBack()
     }
 
@@ -570,11 +573,7 @@ internal fun VideoEditorScreen(
                     redoStack = redoStack.dropLast(1)
                     restoreEdit(next)
                 }) { Icon(Icons.Outlined.Redo, "Redo", tint = if (redoStack.isNotEmpty()) Color.White else VaultSecondary) }
-                IconButton(onClick = { discreteEdit { muted = !muted } }) {
-                    Icon(if (muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp, if (muted) "Restore audio" else "Mute audio", tint = Color.White)
-                }
-                TextButton(enabled = hasChanges && !exporting, colors = ButtonDefaults.textButtonColors(contentColor = Color.White), onClick = { exportVideo(VideoEditorSaveMode.COPY) }) { Text("Save copy") }
-                TextButton(enabled = hasChanges && !exporting, colors = ButtonDefaults.textButtonColors(contentColor = Color.White), onClick = { exportVideo(VideoEditorSaveMode.REPLACE) }) { Text("Save") }
+                TextButton(enabled = hasChanges && !exporting && !saving, colors = ButtonDefaults.textButtonColors(contentColor = Color.White), onClick = ::exportVideo) { Text(if (saving) "Saving…" else "Save copy") }
             }
         },
         bottomBar = {
@@ -668,6 +667,10 @@ internal fun VideoEditorScreen(
                         VideoSlider("Contrast", contrast, -1f..1f, { beginContinuousEdit(); contrast = it }, ::finishContinuousEdit)
                         VideoSlider("Saturation", saturation, -100f..100f, { beginContinuousEdit(); saturation = it }, ::finishContinuousEdit)
                     }
+                    VideoTool.AUDIO -> Row(Modifier.padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        VideoChoice("Original audio", !muted) { discreteEdit { muted = false } }
+                        VideoChoice("Mute audio", muted) { discreteEdit { muted = true } }
+                    }
                     VideoTool.FRAME -> Column(Modifier.padding(horizontal = 12.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
                             VideoFrame.entries.forEach { value -> VideoChoice(value.label, frame == value) {
@@ -723,6 +726,7 @@ internal fun VideoEditorScreen(
                                 VideoTool.LOOK -> Icons.Outlined.AutoFixHigh
                                 VideoTool.TUNE -> Icons.Outlined.Tune
                                 VideoTool.FRAME -> Icons.Outlined.RotateRight
+                                VideoTool.AUDIO -> Icons.AutoMirrored.Outlined.VolumeUp
                                 VideoTool.CAPTIONS -> Icons.Outlined.ClosedCaption
                                 VideoTool.QUALITY -> Icons.Outlined.HighQuality
                             },
@@ -784,7 +788,7 @@ internal fun VideoEditorScreen(
             }
         },
         confirmButton = {
-            TextButton(enabled = !exporting, onClick = { discardPrompt = false; exportVideo(VideoEditorSaveMode.COPY) }) { Text("Save copy") }
+            TextButton(enabled = !exporting && !saving, onClick = { discardPrompt = false; exportVideo() }) { Text("Save copy") }
         },
     )
 }
@@ -1185,7 +1189,14 @@ internal fun saveExportedVideoToGallery(context: Context, file: File, source: Ga
     val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: error("Could not create the edited video")
     try {
         resolver.openOutputStream(uri, "w")?.use { output -> FileInputStream(file).use { it.copyTo(output, 1024 * 1024) } } ?: error("Could not write the edited video")
-        resolver.update(uri, exportedVideoMetadata(file, includePending = Build.VERSION.SDK_INT >= 29), null, null)
+        val metadata = exportedVideoMetadata(file, includePending = Build.VERSION.SDK_INT >= 29)
+        check((metadata.getAsInteger(MediaStore.Video.Media.WIDTH) ?: 0) > 0 &&
+            (metadata.getAsInteger(MediaStore.Video.Media.HEIGHT) ?: 0) > 0) { "The exported video could not be decoded" }
+        val written = resolver.openInputStream(uri)?.use(::editedMediaDigest)
+        check(written != null && java.security.MessageDigest.isEqual(file.inputStream().use(::editedMediaDigest), written)) {
+            "Could not verify the saved video bytes"
+        }
+        check(resolver.update(uri, metadata, null, null) == 1) { "Could not publish the edited video" }
         return uri
     } catch (failure: Throwable) {
         resolver.delete(uri, null, null)
@@ -1193,13 +1204,14 @@ internal fun saveExportedVideoToGallery(context: Context, file: File, source: Ga
     }
 }
 
-internal fun overwriteExportedVideo(context: Context, file: File, source: GalleryMedia): Uri {
-    val resolver = context.contentResolver
-    resolver.openOutputStream(source.uri, "rwt")?.use { output ->
-        FileInputStream(file).use { it.copyTo(output, 1024 * 1024) }
-    } ?: error("Could not open the original video for editing")
-    resolver.update(source.uri, exportedVideoMetadata(file, includePending = false), null, null)
-    return source.uri
+internal fun editedMediaDigest(source: java.io.InputStream): ByteArray {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(128 * 1024)
+    while (true) {
+        val count = source.read(buffer)
+        if (count < 0) return digest.digest()
+        digest.update(buffer, 0, count)
+    }
 }
 
 private fun exportedVideoMetadata(file: File, includePending: Boolean): ContentValues {

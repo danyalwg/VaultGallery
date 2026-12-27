@@ -5,6 +5,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TransferRoutingTest {
+    @Test fun destinationRetainsPhysicalFolderAndRejectsTraversal() {
+        assertTrue(destinationPath("DCIM/Trip/Camera/") == "DCIM/Trip/Camera/")
+        assertTrue(destinationPath("Camera") == "Pictures/Camera/")
+        listOf("..", "DCIM/../Camera", "Android/data/", "/Pictures/X", "Pictures//X").forEach {
+            assertTrue(runCatching { destinationPath(it) }.isFailure)
+        }
+    }
+
     @Test
     fun progressNotificationsAreThrottledWithoutLosingLaterUpdates() {
         val throttle = TransferProgressThrottle(intervalMs = 750L)

@@ -43,14 +43,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
@@ -100,6 +96,7 @@ import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.CleaningServices
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -176,12 +173,11 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -224,6 +220,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 class SecureGalleryActivity : FragmentActivity() {
+    internal var onVolumeUp: (() -> Unit)? = null
+    private var returningFromHome = false
+    private var browseSession by mutableIntStateOf(0)
+    internal var preserveSession = false
+
+    override fun onUserLeaveHint() {
+        returningFromHome = true
+        super.onUserLeaveHint()
+    }
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.isVolumeUpPress()) onVolumeUp?.invoke()
+        return super.dispatchKeyEvent(event)
+    }
     private val secureViewModel by viewModels<SecureGalleryViewModel>()
     private var biometricInProgress = false
     private var biometricEnrollment = false
@@ -233,7 +242,9 @@ class SecureGalleryActivity : FragmentActivity() {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) secureViewModel.onScreenOff()
         }
     }
-    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) Toast.makeText(this, "Transfer is running. Enable notifications in Android settings to track it outside the app.", Toast.LENGTH_LONG).show()
+    }
     private val persistentStoragePermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         if (SecureVault.hasPersistentStorageAccess(this)) recreate()
     }
@@ -276,6 +287,21 @@ class SecureGalleryActivity : FragmentActivity() {
                 }
             },
         )
+    }
+
+    internal fun runTransferWithNotificationPermission(action: () -> Unit) {
+        // Enqueue before displaying the system dialog so rotation/process recreation cannot
+        // discard an Activity-held callback or cause the transfer to run twice on resume.
+        action()
+        if (Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val preferences = getSharedPreferences("gallery-settings", MODE_PRIVATE)
+        if (preferences.getBoolean("post_notifications_request_attempted", false)) return
+        preferences.edit().putBoolean("post_notifications_request_attempted", true).apply()
+        notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
 
     fun toggleViewerOrientation() {
@@ -323,9 +349,6 @@ class SecureGalleryActivity : FragmentActivity() {
             IntentFilter(Intent.ACTION_SCREEN_OFF),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
-        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -382,6 +405,7 @@ class SecureGalleryActivity : FragmentActivity() {
             VaultTheme {
                 var pendingIncoming by remember { mutableStateOf(allIncoming) }
                 Box(Modifier.fillMaxSize()) {
+                    androidx.compose.runtime.key(browseSession) {
                     SecureGalleryApp(
                         viewModel = secureViewModel,
                         onShare = ::shareSecure,
@@ -394,17 +418,23 @@ class SecureGalleryActivity : FragmentActivity() {
                         incomingSourceKind = incomingSourceKind,
                         incomingSourceFolderCount = incomingSourceFolderCount,
                         onIncomingDestination = { album ->
-                            secureViewModel.queueImport(pendingIncoming, move = incomingMove, targetAlbum = album)
+                            val importUris = pendingIncoming
+                            runTransferWithNotificationPermission {
+                                secureViewModel.queueImport(importUris, move = incomingMove, targetAlbum = album)
+                            }
                             pendingIncoming = emptyList()
                         },
                         onCancelIncoming = { pendingIncoming = emptyList() },
                     )
+                    }
                 }
             }
         }
     }
 
     override fun onStop() {
+        if (returningFromHome && !isChangingConfigurations && !preserveSession) browseSession++
+        returningFromHome = false
         // Security lifecycle is deliberately independent from playback/audio-focus policy. A call,
         // system chooser or another full-screen activity must never keep the unlocked vault and its
         // item keys resident after Secure Gallery is no longer visible. BiometricPrompt is the only
@@ -417,12 +447,14 @@ class SecureGalleryActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
+        returningFromHome = false
         applyScreenshotProtection()
         if (persistentStorageGate) {
             if (SecureVault.hasPersistentStorageAccess(this)) recreate()
             return
         }
         secureViewModel.onForegrounded()
+        applyViewerImmersive(getSharedPreferences("gallery-settings", 0).getBoolean("full_screen_scroll", false))
     }
 
     fun applyScreenshotProtection(
@@ -498,10 +530,7 @@ class SecureGalleryActivity : FragmentActivity() {
     }
 
     private fun playSecureVideo(item: SecureItem) {
-        val uri = com.danyal.vaultgallery.security.SecureMediaProvider.uri(this, item)
-        // The standalone player is another activity in this app. Keep the already-authenticated
-        // session alive while it owns playback; returning to Secure Gallery resumes normal timeout.
-        secureViewModel.authorizeExternalAccess(60 * 60_000L)
+        val uri = secureViewModel.playbackUri(item, packageName, 60 * 60_000L) ?: return
         startActivity(
             Intent(this, VaultVideoPlayerActivity::class.java)
                 .setDataAndType(uri, item.mimeType)
@@ -532,22 +561,33 @@ private fun SecureGalleryApp(
     val motion = LocalVaultMotion.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    fun runTransfer(action: () -> Unit) {
+        val activity = context as? SecureGalleryActivity
+        if (activity == null) action() else activity.runTransferWithNotificationPermission(action)
+    }
     val securePreferences = remember { context.getSharedPreferences("secure-gallery-settings", 0) }
     val gridColumns = securePreferences.getInt("grid_columns", 4).coerceIn(3, 12)
     val state by viewModel.state.collectAsStateWithLifecycle()
     val publicAlbums by produceState<List<GalleryAlbum>>(initialValue = emptyList(), state.unlocked) {
         value = if (state.unlocked) {
-            val repository = MediaStoreRepository(context)
-            repository.albums(repository.loadMedia(), mergeMatchingNames = true)
+            withContext(Dispatchers.IO) {
+                val repository = MediaStoreRepository(context)
+                try { repository.albums(repository.loadMedia(), mergeMatchingNames = false) }
+                catch (_: SecurityException) { emptyList() }
+            }
         } else emptyList()
     }
-    var tab by remember { mutableStateOf(SecureTab.PICTURES) }
+    fun homeTab() = SecureTab.entries.firstOrNull {
+        it != SecureTab.MENU && it.name == securePreferences.getString("resume_tab", null)
+    } ?: SecureTab.PICTURES
+    var tab by remember { mutableStateOf(homeTab()) }
     var menuOpen by remember { mutableStateOf(false) }
     var viewer by remember { mutableStateOf<SecureItem?>(null) }
     var viewerItems by remember { mutableStateOf<List<SecureItem>>(emptyList()) }
     var editorItem by remember { mutableStateOf<SecureItem?>(null) }
     var editorLaunchMode by remember { mutableStateOf(EditorLaunchMode.STANDARD) }
     var secureCreativeRequest by remember { mutableStateOf<Pair<CreationType, List<SecureItem>>?>(null) }
+    var secureCreationPicker by remember { mutableStateOf<Pair<CreationType, List<SecureItem>>?>(null) }
     var settings by remember { mutableStateOf(false) }
     var trashOpen by remember { mutableStateOf(false) }
     var secureAlbum by remember { mutableStateOf<String?>(null) }
@@ -560,11 +600,13 @@ private fun SecureGalleryApp(
     val secureQualityCollections by produceState<Map<QualityReviewReason, List<SecureItem>>?>(initialValue = null, state.unlocked, state.items, secureCollection) {
         value = if (state.unlocked && secureCollection == "Clean out") viewModel.qualityReviewItems(state.items) else null
     }
-    var resumeStateApplied by remember { mutableStateOf(false) }
-    var automaticBiometricEnrollmentAttempted by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var selectedAlbums by remember { mutableStateOf<Set<String>>(emptySet()) }
     var pickedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    androidx.compose.runtime.SideEffect {
+        (context as? SecureGalleryActivity)?.preserveSession =
+            editorItem != null || secureCreativeRequest != null || secureCreationPicker != null || pickedUris.isNotEmpty()
+    }
     val sharedGalleryPreferences = remember { context.getSharedPreferences("gallery-settings", 0) }
     fun openSecureItem(item: SecureItem, visibleItems: List<SecureItem>) {
         if (item.isVideo && sharedGalleryPreferences.getBoolean("external_player", false)) {
@@ -587,6 +629,8 @@ private fun SecureGalleryApp(
             menuOpen = false
             viewerItems = emptyList()
             editorItem = null
+            secureCreativeRequest = null
+            secureCreationPicker = null
             settings = false
             trashOpen = false
             secureAlbum = null
@@ -595,43 +639,7 @@ private fun SecureGalleryApp(
             secureSimilarIds = null
             selectedIds = emptySet()
             selectedAlbums = emptySet()
-            tab = SecureTab.PICTURES
-            resumeStateApplied = false
-            automaticBiometricEnrollmentAttempted = false
-        }
-    }
-    LaunchedEffect(state.unlocked, state.biometricEnabled, biometricsAvailable) {
-        if (
-            state.unlocked &&
-            biometricsAvailable &&
-            !state.biometricEnabled &&
-            !automaticBiometricEnrollmentAttempted
-        ) {
-            automaticBiometricEnrollmentAttempted = true
-            delay(300)
-            onBiometricEnrollment()
-        }
-    }
-    LaunchedEffect(state.unlocked, state.items) {
-        if (state.unlocked && !resumeStateApplied) {
-            tab = runCatching {
-                SecureTab.valueOf(securePreferences.getString("resume_tab", SecureTab.PICTURES.name).orEmpty())
-            }.getOrDefault(SecureTab.PICTURES).let { if (it == SecureTab.MENU) SecureTab.PICTURES else it }
-            val savedAlbum = securePreferences.getString("resume_album", null)
-            val savedCollection = securePreferences.getString("resume_collection", null)
-            secureAlbum = savedAlbum?.takeIf { album -> state.items.any { it.albumName == album } }
-            secureCollection = savedCollection?.takeIf { it in setOf("Videos", "Favourites", "Recent", "Clean out", "Locations", "Shared albums") }
-            if (secureAlbum != null || secureCollection != null) tab = SecureTab.PICTURES
-            resumeStateApplied = true
-        }
-    }
-    LaunchedEffect(state.unlocked, resumeStateApplied, tab, secureAlbum, secureCollection) {
-        if (state.unlocked && resumeStateApplied) {
-            securePreferences.edit()
-                .putString("resume_tab", tab.name)
-                .putString("resume_album", secureAlbum)
-                .putString("resume_collection", secureCollection)
-                .apply()
+            tab = homeTab()
         }
     }
     LaunchedEffect(secureCollection) {
@@ -650,22 +658,32 @@ private fun SecureGalleryApp(
             viewModel.consumeNotice()
         }
     }
-    BackHandler(state.unlocked && (menuOpen || editorItem != null || viewer != null || settings || trashOpen || secureAlbum != null || secureCollection != null || secureSimilarIds != null || selectedIds.isNotEmpty() || selectedAlbums.isNotEmpty())) {
+    BackHandler(state.unlocked && (menuOpen || editorItem != null || viewer != null || secureCreativeRequest != null || secureCreationPicker != null || settings || trashOpen || secureAlbum != null || secureCollection != null || secureSimilarIds != null || selectedIds.isNotEmpty() || selectedAlbums.isNotEmpty())) {
         when {
             menuOpen -> menuOpen = false
+            secureCreativeRequest != null -> secureCreativeRequest = null
+            secureCreationPicker != null -> secureCreationPicker = null
             editorItem != null -> editorItem = null
             viewer != null -> { (context as? SecureGalleryActivity)?.restoreViewerOrientation(); viewer = null }
             settings -> settings = false
             trashOpen -> trashOpen = false
             selectedIds.isNotEmpty() -> selectedIds = emptySet()
             selectedAlbums.isNotEmpty() -> selectedAlbums = emptySet()
-            secureAlbum != null -> secureAlbum = null
+            secureAlbum != null -> { secureAlbum = null; tab = SecureTab.ALBUMS }
             secureCollection != null || secureSimilarIds != null -> { secureCollection = null; secureSimilarIds = null }
         }
     }
 
     if (!state.unlocked) {
         SecureAuthScreen(state, viewModel::setup, viewModel::unlock, biometricsAvailable, onBiometricUnlock)
+        return
+    }
+    secureCreationPicker?.let { (type, candidates) ->
+        CreationItemsPicker(
+            type = type, candidates = candidates, itemKey = SecureItem::id,
+            onCancel = { secureCreationPicker = null },
+            onDone = { chosen -> secureCreativeRequest = type to chosen; secureCreationPicker = null },
+        ) { item, checked, toggle -> SecureTile(item, selected = checked, onOpen = { toggle() }) }
         return
     }
     secureCreativeRequest?.let { request ->
@@ -729,8 +747,8 @@ private fun SecureGalleryApp(
             },
             onCreateGif = { secureCreativeRequest = CreationType.GIF to listOf(viewer!!) },
             onFavourite = { viewModel.setFavourite(viewer!!, !viewer!!.isFavourite) },
-            onCopyOut = { album -> viewModel.export(listOf(viewer!!), false, album) },
-            onMoveOut = { album -> viewModel.export(listOf(viewer!!), true, album); (context as? SecureGalleryActivity)?.restoreViewerOrientation(); viewer = null },
+            onCopyOut = { album -> runTransfer { viewModel.export(listOf(viewer!!), false, album) } },
+            onMoveOut = { album -> runTransfer { viewModel.export(listOf(viewer!!), true, album) }; (context as? SecureGalleryActivity)?.restoreViewerOrientation(); viewer = null },
             onDelete = { viewModel.delete(viewer!!); (context as? SecureGalleryActivity)?.restoreViewerOrientation(); viewer = null },
         )
         return
@@ -759,11 +777,12 @@ private fun SecureGalleryApp(
                     selectedItems = selectedItems,
                     existingAlbums = state.items.groupBy { it.albumName },
                     publicAlbums = publicAlbums,
-                    onCopyOut = { album -> viewModel.export(selectedItems, false, album); selectedIds = emptySet() },
-                    onMoveOut = { album -> viewModel.export(selectedItems, true, album); selectedIds = emptySet() },
+                    onCopyOut = { album -> runTransfer { viewModel.export(selectedItems, false, album) }; selectedIds = emptySet() },
+                    onMoveOut = { album -> runTransfer { viewModel.export(selectedItems, true, album) }; selectedIds = emptySet() },
                     onPlaceInAlbum = { name, copy -> viewModel.placeInAlbum(selectedItems, name, copy); selectedIds = emptySet() },
                     onCreate = { type ->
-                        secureCreativeRequest = type to selectedItems
+                        if (selectedItems.size <= type.selectionLimit) secureCreativeRequest = type to selectedItems
+                        else secureCreationPicker = type to selectedItems
                     },
                     onShare = {
                         scope.launch {
@@ -775,7 +794,7 @@ private fun SecureGalleryApp(
                     onTag = { tag -> viewModel.updateMetadata(selectedItems, tag = tag); selectedIds = emptySet() },
                     onDate = { timestamp -> viewModel.updateMetadata(selectedItems, dateTakenMs = timestamp); selectedIds = emptySet() },
                     onLocation = { latitude, longitude -> viewModel.updateMetadata(selectedItems, latitude = latitude, longitude = longitude, replaceLocation = true); selectedIds = emptySet() },
-                    onStoragePolicy = { policy -> viewModel.convertStoragePolicy(selectedItems, policy); selectedIds = emptySet() },
+                    onStoragePolicy = { policy -> runTransfer { viewModel.convertStoragePolicy(selectedItems, policy) }; selectedIds = emptySet() },
                     onDelete = { viewModel.delete(selectedItems); selectedIds = emptySet() },
                     onCancel = { selectedIds = emptySet() },
                 )
@@ -786,11 +805,11 @@ private fun SecureGalleryApp(
                     selectedItems = albumItems,
                     secureAlbums = state.items.groupBy { it.albumName },
                     publicAlbums = publicAlbums,
-                    onCopyOut = { album -> viewModel.export(albumItems, false, album); selectedAlbums = emptySet() },
-                    onMoveOut = { album -> viewModel.export(albumItems, true, album); selectedAlbums = emptySet() },
+                    onCopyOut = { album -> runTransfer { viewModel.export(albumItems, false, album) }; selectedAlbums = emptySet() },
+                    onMoveOut = { album -> runTransfer { viewModel.export(albumItems, true, album) }; selectedAlbums = emptySet() },
                     onRename = { name -> viewModel.placeInAlbum(albumItems, name, false); selectedAlbums = emptySet() },
                     onPlaceInAlbum = { name, copy -> viewModel.placeInAlbum(albumItems, name, copy); selectedAlbums = emptySet() },
-                    onStoragePolicy = { policy -> viewModel.convertStoragePolicy(albumItems, policy); selectedAlbums = emptySet() },
+                    onStoragePolicy = { policy -> runTransfer { viewModel.convertStoragePolicy(albumItems, policy) }; selectedAlbums = emptySet() },
                     onDelete = { viewModel.delete(albumItems); selectedAlbums = emptySet() },
                     onCancel = { selectedAlbums = emptySet() },
                 )
@@ -799,9 +818,13 @@ private fun SecureGalleryApp(
                 else {
                     menuOpen = false
                     tab = next
+                    securePreferences.edit().putString("resume_tab", next.name)
+                        .remove("resume_album").remove("resume_collection").apply()
                     selectedIds = emptySet()
                     selectedAlbums = emptySet()
-                    if (next != SecureTab.PICTURES) { secureAlbum = null; secureCollection = null }
+                    secureAlbum = null
+                    secureCollection = null
+                    secureSimilarIds = null
                 }
             }
             }
@@ -834,14 +857,14 @@ private fun SecureGalleryApp(
                     } else secureCollectionItems(state.items, secureCollection))
                         .filter { secureAlbum == null || it.albumName == secureAlbum },
                     title = secureAlbum ?: secureCollection ?: "Secure Gallery",
-                    onBack = if (secureAlbum == null && secureCollection == null) null else ({ secureAlbum = null; secureCollection = null }),
+                    onBack = if (secureAlbum == null && secureCollection == null) null else ({ if (secureAlbum != null) tab = SecureTab.ALBUMS; secureAlbum = null; secureCollection = null; secureSimilarIds = null }),
                     onImport = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
                     selected = selectedIds,
                     onSelect = { id -> selectedIds = selectedIds.toMutableSet().apply { if (!add(id)) remove(id) } },
                     onSelectionSet = { selectedIds = it },
                     onSelectAll = { visible -> selectedIds = visible.mapTo(LinkedHashSet()) { it.id } },
                     onCreate = { type, visible ->
-                        secureCreativeRequest = type to visible
+                        secureCreationPicker = type to visible
                     },
                     cleanOutReason = secureCleanReason,
                     cleanOutCounts = if (secureCollection == "Clean out") {
@@ -860,9 +883,10 @@ private fun SecureGalleryApp(
                     publicAlbums = publicAlbums,
                     selected = selectedAlbums,
                     onToggleSelection = { album -> selectedAlbums = selectedAlbums.toMutableSet().apply { if (!add(album)) remove(album) } },
+                    onSelectionSet = { selectedAlbums = it },
                     onOpen = { album -> secureAlbum = album; tab = SecureTab.PICTURES; selectedAlbums = emptySet() },
-                    onCopyOut = { source, target -> viewModel.export(state.items.filter { it.albumName == source }, false, target) },
-                    onMoveOut = { source, target -> viewModel.export(state.items.filter { it.albumName == source }, true, target) },
+                    onCopyOut = { source, target -> runTransfer { viewModel.export(state.items.filter { it.albumName == source }, false, target) } },
+                    onMoveOut = { source, target -> runTransfer { viewModel.export(state.items.filter { it.albumName == source }, true, target) } },
                 )
                 shownDestination == SecureTab.STORIES.name -> SecureStories(state.items) { story -> viewerItems = story; viewer = story.firstOrNull() }
                 else -> SecurePictures(
@@ -871,7 +895,7 @@ private fun SecureGalleryApp(
                     onSelect = { id -> selectedIds = selectedIds.toMutableSet().apply { if (!add(id)) remove(id) } },
                     onSelectionSet = { selectedIds = it }, onSelectAll = { visible -> selectedIds = visible.mapTo(LinkedHashSet()) { it.id } },
                     onCreate = { type, visible ->
-                        secureCreativeRequest = type to visible
+                        secureCreationPicker = type to visible
                     }, onOpen = { item, displayed -> openSecureItem(item, displayed) },
                 )
             }
@@ -908,14 +932,22 @@ private fun SecureGalleryApp(
             }
         }
     }
+    fun openCollection(name: String) {
+        menuOpen = false
+        secureAlbum = null
+        secureSimilarIds = null
+        secureCleanReason = null
+        secureCollection = name
+        tab = SecureTab.PICTURES
+    }
     if (menuOpen) ModalBottomSheet(onDismissRequest = { menuOpen = false }, containerColor = VaultRaised, dragHandle = null) {
         SecureMenuSheet(
-            onVideos = { menuOpen = false; secureCollection = "Videos"; tab = SecureTab.PICTURES },
-            onFavourites = { menuOpen = false; secureCollection = "Favourites"; tab = SecureTab.PICTURES },
-            onRecent = { menuOpen = false; secureCollection = "Recent"; tab = SecureTab.PICTURES },
-            onCleanOut = { menuOpen = false; secureCleanReason = null; secureCollection = "Clean out"; tab = SecureTab.PICTURES },
-            onLocations = { menuOpen = false; secureCollection = "Locations"; tab = SecureTab.PICTURES },
-            onShared = { menuOpen = false; secureCollection = "Shared albums"; tab = SecureTab.PICTURES },
+            onVideos = { openCollection("Videos") },
+            onFavourites = { openCollection("Favourites") },
+            onRecent = { openCollection("Recent") },
+            onCleanOut = { openCollection("Clean out") },
+            onLocations = { openCollection("Locations") },
+            onShared = { openCollection("Share media") },
             onImport = { menuOpen = false; picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
             onSettings = { menuOpen = false; settings = true },
             onTrash = { menuOpen = false; trashOpen = true },
@@ -937,7 +969,11 @@ private fun SecureGalleryApp(
             sourceAlbumNames = emptySet(),
             allowOriginalFolders = true,
             onDismiss = { pickedUris = emptyList() },
-            onSelect = { album -> viewModel.queueImport(pickedUris, targetAlbum = album); pickedUris = emptyList() },
+            onSelect = { album ->
+                val uris = pickedUris
+                runTransfer { viewModel.queueImport(uris, targetAlbum = album) }
+                pickedUris = emptyList()
+            },
         )
     }
 }
@@ -950,13 +986,29 @@ private fun SecureAuthScreen(
     biometricsAvailable: Boolean,
     onBiometricUnlock: () -> Unit,
 ) {
+    if (state.recoveryRequired) {
+        Box(
+            Modifier.fillMaxSize().background(VaultBackground).statusBarsPadding().navigationBarsPadding().padding(28.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Secure Gallery needs recovery", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center)
+                Text(
+                    "The vault could not be opened safely. Its files have not been reset. Check that vault storage is accessible, then reopen Secure Gallery. Keep the existing vault and any backup.",
+                    color = VaultSecondary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+        return
+    }
     var secret by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
     var autoBiometricAttempted by remember { mutableStateOf(false) }
     var submittedPin by remember { mutableStateOf<String?>(null) }
     val pinFocusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val pinAllowed = !state.configured || state.unlockPolicy != SecureUnlockPolicy.BIOMETRIC_ONLY
+    val pinAllowed = !state.configured || state.unlockPolicy != SecureUnlockPolicy.BIOMETRIC_ONLY || !state.biometricEnabled
     val biometricAllowed = state.configured && state.unlockPolicy != SecureUnlockPolicy.PIN_ONLY
     LaunchedEffect(state.configured, state.biometricEnabled, biometricsAvailable, state.unlockPolicy) {
         if (biometricAllowed && state.biometricEnabled && biometricsAvailable && !autoBiometricAttempted) {
@@ -1073,8 +1125,8 @@ private fun SecureCreativeStudio(
 ) {
     val context = LocalContext.current
     val usable = remember(candidates) { candidates.distinctBy { it.id } }
-    val limit = if (type == CreationType.COLLAGE) 9 else 16
-    var selectedIds by remember(usable, type) { mutableStateOf(usable.take(if (type == CreationType.COLLAGE) 4 else 8).map { it.id }) }
+    val limit = type.selectionLimit
+    var selectedIds by remember(usable, type) { mutableStateOf(usable.map { it.id }) }
     var options by remember(type) { mutableStateOf(CreativeOptions()) }
     val musicPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -1305,7 +1357,6 @@ private fun SecurePictures(
     onCleanOutReasonChanged: (QualityReviewReason?) -> Unit = {},
 ) {
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     var searchOpen by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
@@ -1319,46 +1370,32 @@ private fun SecurePictures(
             .sortedSecureByPreference(sort)
     }
     val gridState = rememberLazyGridState()
-    val scope = rememberCoroutineScope()
     val orderedIds = remember(visible) { visible.map { it.id } }
-    val latestSelected by rememberUpdatedState(selected)
-    val latestSelectionSet by rememberUpdatedState(onSelectionSet)
-    var dragAnchor by remember { mutableStateOf<String?>(null) }
-    var dragBase by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var dragSelect by remember { mutableStateOf(true) }
     val visibleColumns = remember(gridColumns) { mutableIntStateOf(gridColumns.coerceIn(3, 12)) }
-
-    fun itemAt(x: Float, y: Float): String? = gridState.layoutInfo.visibleItemsInfo
-        .lastOrNull { info ->
-            info.key is String && info.key in orderedIds && x >= info.offset.x && x <= info.offset.x + info.size.width &&
-                y >= info.offset.y && y <= info.offset.y + info.size.height
-        }?.key as? String
-
-    fun updateSlideSelection(current: String) {
-        val anchor = dragAnchor ?: return
-        latestSelectionSet(GalleryLogic.slideSelection(orderedIds, dragBase, anchor, current, dragSelect))
-    }
+    var selecting by remember(title) { mutableStateOf(title == "Share media") }
+    LaunchedEffect(selected.isNotEmpty()) { if (selected.isNotEmpty()) selecting = false }
+    BackHandler(selected.isEmpty() && (searchOpen || selecting)) { if (selecting) selecting = false else { searchOpen = false; query = "" } }
     if (slideshow) {
         SecureSlideshow(visible.filterNot { it.isVideo }, viewModel = androidx.lifecycle.viewmodel.compose.viewModel(), onBack = { slideshow = false })
         return
     }
     Column(Modifier.fillMaxSize()) {
-        if (selected.isNotEmpty()) {
+        if (selecting || selected.isNotEmpty()) {
             CollectionSelectionHeader(
                 items = visible,
                 selected = selected,
                 keyOf = { it.id },
                 dateOf = { it.dateTakenMs },
                 onSelectionSet = onSelectionSet,
-                onCancel = { onSelectionSet(emptySet()) },
+                onCancel = { selecting = false; onSelectionSet(emptySet()) },
             )
         } else SecureToolbar(title, onBack) {
-            IconButton(onClick = { searchOpen = !searchOpen }) { Icon(Icons.Outlined.Search, "Search secure media") }
+            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) { Icon(Icons.Outlined.Search, "Search secure media") }
             IconButton(onClick = onImport) { Icon(Icons.Outlined.Upload, "Import media") }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "More options") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Select") }, onClick = { menu = false; visible.firstOrNull()?.let { onSelect(it.id) } })
+                    DropdownMenuItem(text = { Text("Select") }, enabled = visible.isNotEmpty(), onClick = { menu = false; selecting = true })
                     DropdownMenuItem(text = { Text("Sort: ${sort.label}") }, onClick = { menu = false; sortDialog = true })
                     DropdownMenuItem(text = { Text("Create") }, onClick = { menu = false; createDialog = true })
                     DropdownMenuItem(text = { Text("Start slideshow") }, onClick = {
@@ -1368,7 +1405,7 @@ private fun SecurePictures(
                 }
             }
         }
-        if (searchOpen) OutlinedTextField(query, { query = it }, label = { Text("Search names and albums") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp))
+        if (searchOpen && !selecting && selected.isEmpty()) OutlinedTextField(query, { query = it }, label = { Text("Search names and albums") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp))
         if (cleanOutCounts != null) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -1418,31 +1455,7 @@ private fun SecurePictures(
                 horizontalArrangement = Arrangement.spacedBy(2.dp), verticalArrangement = Arrangement.spacedBy(2.dp),
                 modifier = Modifier.pinchToResizeGrid(visibleColumns, 3, 12, gridState) { columns ->
                     preferences.edit().putInt("grid_columns", columns).apply()
-                }.pointerInput(visible) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
-                        itemAt(longPress.position.x, longPress.position.y)?.let { id ->
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            dragAnchor = id
-                            dragBase = latestSelected
-                            dragSelect = id !in latestSelected
-                            updateSlideSelection(id)
-                        }
-                        while (true) {
-                            val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                            if (!change.pressed) break
-                            change.consume()
-                            val viewportHeight = gridState.layoutInfo.viewportSize.height.toFloat()
-                            when {
-                                change.position.y < 88f -> scope.launch { gridState.scrollBy(-30f) }
-                                change.position.y > viewportHeight - 88f -> scope.launch { gridState.scrollBy(30f) }
-                            }
-                            itemAt(change.position.x, change.position.y)?.let(::updateSlideSelection)
-                        }
-                        dragAnchor = null
-                    }
-                },
+                }.slideSelectGrid(gridState, orderedIds, selected, onSelectionSet),
             ) {
                 val datedGroups: List<Pair<String?, List<SecureItem>>> = if (sort == MediaSort.NEWEST || sort == MediaSort.OLDEST) {
                     visible.groupBy { item ->
@@ -1454,7 +1467,7 @@ private fun SecurePictures(
                         Text(date, style = MaterialTheme.typography.titleMedium, modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp))
                     }
                     items(datedItems, key = { it.id }) { item ->
-                        SecureTile(item, selected = item.id in selected, selectionMode = selected.isNotEmpty(), onSelect = onSelect, onOpen = { opened -> onOpen(opened, visible) })
+                        SecureTile(item, selected = item.id in selected, selectionMode = selecting || selected.isNotEmpty(), onSelect = onSelect, slideSelection = true, onOpen = { opened -> onOpen(opened, visible) })
                     }
                 }
             }
@@ -1469,7 +1482,8 @@ private fun SecurePictures(
 
 @Composable
 private fun SecureSlideshow(items: List<SecureItem>, viewModel: SecureGalleryViewModel, onBack: () -> Unit) {
-    if (items.isEmpty()) { onBack(); return }
+    if (items.isEmpty()) { LaunchedEffect(Unit) { onBack() }; return }
+    BackHandler(onBack = onBack)
     val motion = LocalVaultMotion.current
     var index by remember(items) { mutableIntStateOf(0) }
     LaunchedEffect(index, items) { delay(3_500); if (index < items.lastIndex) index++ else onBack() }
@@ -1479,8 +1493,8 @@ private fun SecureSlideshow(items: List<SecureItem>, viewModel: SecureGalleryVie
             label = "secure slideshow",
             transitionSpec = { fadeIn(tween(motion.duration(motion.deliberateMs))) togetherWith fadeOut(tween(motion.duration(motion.deliberateMs))) },
         ) { SecureImage(it, viewModel) }
-        IconButton(onClick = onBack, modifier = Modifier.statusBarsPadding().padding(10.dp)) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close slideshow", tint = Color.White) }
-        Text("${index + 1} / ${items.size}", color = Color.White, modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(22.dp))
+        IconButton(onClick = onBack, modifier = Modifier.statusBarsPadding().padding(10.dp).background(Color(0xAA000000), CircleShape)) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Close slideshow", tint = Color.White) }
+        Text("${index + 1} / ${items.size}", color = Color.White, modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(18.dp).background(Color(0xAA000000), CircleShape).padding(horizontal = 12.dp, vertical = 5.dp))
     }
 }
 
@@ -1492,12 +1506,16 @@ private fun SecureTile(
     selectionMode: Boolean = false,
     interactive: Boolean = true,
     onSelect: ((String) -> Unit)? = null,
+    slideSelection: Boolean = false,
     onOpen: (SecureItem) -> Unit,
 ) {
     val viewModel: SecureGalleryViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
-    val interaction = if (interactive) Modifier.combinedClickable(
+    val interaction = if (interactive) Modifier.semantics {
+        this.selected = selected
+        if (slideSelection && onSelect != null) onLongClick(if (selected) "Deselect" else "Select") { onSelect(item.id); true }
+    }.combinedClickable(
         onClick = { if (selectionMode && onSelect != null) onSelect(item.id) else onOpen(item) },
-        onLongClick = { onSelect?.invoke(item.id) ?: onOpen(item) },
+        onLongClick = if (slideSelection) null else ({ onSelect?.invoke(item.id) ?: onOpen(item) }),
     ) else Modifier
     Box(modifier.clip(RoundedCornerShape(1.dp)).background(VaultSurface).then(interaction), contentAlignment = Alignment.Center) {
         if (item.isVideo) {
@@ -1559,15 +1577,13 @@ private fun SecureSelectionBar(
         }
         Row(Modifier.fillMaxWidth().height(78.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
             SecureMenuAction(Icons.Outlined.Movie, "Create") { createDialog = true }
-            SecureMenuAction(Icons.Outlined.Share, "Copy") { onCopyOut("") }
-            SecureMenuAction(Icons.Outlined.Upload, "Move") { onMoveOut("") }
+            SecureMenuAction(Icons.Outlined.ContentCopy, "Copy") { publicTransferMove = false }
+            SecureMenuAction(Icons.Outlined.Upload, "Move") { publicTransferMove = true }
             Box {
                 SecureMenuAction(Icons.Outlined.MoreVert, "More") { moreMenu = true }
                 DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
                     DropdownMenuItem(text = { Text("Copy to secure album") }, leadingIcon = { Icon(Icons.Outlined.Collections, null) }, onClick = { moreMenu = false; secureTransferMove = false })
                     DropdownMenuItem(text = { Text("Move to secure album") }, leadingIcon = { Icon(Icons.Outlined.Upload, null) }, onClick = { moreMenu = false; secureTransferMove = true })
-                    DropdownMenuItem(text = { Text("Copy and merge into one Gallery album") }, onClick = { moreMenu = false; publicTransferMove = false })
-                    DropdownMenuItem(text = { Text("Move and merge into one Gallery album") }, onClick = { moreMenu = false; publicTransferMove = true })
                     DropdownMenuItem(text = { Text("Share") }, leadingIcon = { Icon(Icons.Outlined.Share, null) }, onClick = { moreMenu = false; onShare() })
                     DropdownMenuItem(text = { Text(if (selectedItems.all { it.isFavourite }) "Remove from favourites" else "Add to favourites") }, leadingIcon = { Icon(Icons.Outlined.Favorite, null) }, onClick = {
                         moreMenu = false; onFavourite(!selectedItems.all { it.isFavourite })
@@ -1610,7 +1626,7 @@ private fun SecureSelectionBar(
         title = { Text("Add secure tag") },
         text = { OutlinedTextField(tagText, { tagText = it.take(60) }, label = { Text("Tag") }, singleLine = true) },
         dismissButton = { TextButton(onClick = { tagDialog = false }) { Text("Cancel") } },
-        confirmButton = { TextButton(onClick = { tagDialog = false; onTag(tagText.trim()) }) { Text("Save") } },
+        confirmButton = { TextButton(enabled = tagText.isNotBlank(), onClick = { tagDialog = false; onTag(tagText.trim()); tagText = "" }) { Text("Save") } },
     )
     if (dateDialog) AlertDialog(
         onDismissRequest = { dateDialog = false },
@@ -1789,8 +1805,8 @@ private fun SecureAlbumSelectionBar(
             TextButton(onClick = onCancel) { Text("Cancel") }
         }
         Row(Modifier.fillMaxWidth().height(78.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-            SecureMenuAction(Icons.Outlined.Share, "Copy") { onCopyOut("") }
-            SecureMenuAction(Icons.Outlined.Upload, "Move") { onMoveOut("") }
+            SecureMenuAction(Icons.Outlined.ContentCopy, "Copy") { publicTransferMove = false }
+            SecureMenuAction(Icons.Outlined.Upload, "Move") { publicTransferMove = true }
             SecureMenuAction(Icons.Outlined.Delete, "Delete") { deletePrompt = true }
             Box {
                 SecureMenuAction(Icons.Outlined.MoreVert, "More") { more = true }
@@ -1802,8 +1818,6 @@ private fun SecureAlbumSelectionBar(
                     )
                     DropdownMenuItem(text = { Text("Copy into secure album") }, onClick = { more = false; secureTransferMove = false })
                     DropdownMenuItem(text = { Text("Move into secure album") }, onClick = { more = false; secureTransferMove = true })
-                    DropdownMenuItem(text = { Text("Copy and merge into one Gallery album") }, onClick = { more = false; publicTransferMove = false })
-                    DropdownMenuItem(text = { Text("Move and merge into one Gallery album") }, onClick = { more = false; publicTransferMove = true })
                     if (selectedItems.any { it.storagePolicy != SecureStoragePolicy.ENCRYPTED }) DropdownMenuItem(text = { Text("Encrypt selected albums") }, onClick = { more = false; onStoragePolicy(SecureStoragePolicy.ENCRYPTED) })
                     if (selectedItems.any { it.storagePolicy != SecureStoragePolicy.LOCKED_ONLY }) DropdownMenuItem(text = { Text("Use locked-only storage") }, onClick = { more = false; onStoragePolicy(SecureStoragePolicy.LOCKED_ONLY) })
                 }
@@ -1854,12 +1868,12 @@ private fun SecureAlbums(
     publicAlbums: List<GalleryAlbum>,
     selected: Set<String>,
     onToggleSelection: (String) -> Unit,
+    onSelectionSet: (Set<String>) -> Unit,
     onOpen: (String) -> Unit,
     onCopyOut: (String, String) -> Unit,
     onMoveOut: (String, String) -> Unit,
 ) {
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val preferences = remember { context.getSharedPreferences("secure-album-settings", 0) }
     var coverVersion by remember { mutableIntStateOf(0) }
     val albums = remember(items, coverVersion) { items.groupBy { it.albumName }.toList() }
@@ -1881,6 +1895,9 @@ private fun SecureAlbums(
     }
     val albumGridState = rememberLazyGridState()
     val listMode = albumColumns.intValue == 1
+    var selecting by remember { mutableStateOf(false) }
+    LaunchedEffect(selected.isNotEmpty()) { if (selected.isNotEmpty()) selecting = false }
+    BackHandler(selected.isEmpty() && (searchOpen || selecting)) { if (selecting) selecting = false else { searchOpen = false; query = "" } }
     val visibleAlbums = remember(albums, query, sortMode, showEssential, essentialNames, hiddenNames) {
         albums.filter { it.first !in hiddenNames }
             .filter { !showEssential || it.first in essentialNames }
@@ -1894,21 +1911,22 @@ private fun SecureAlbums(
             }.withSecureCameraFirst()
         }
     }
+    val orderedIds = remember(visibleAlbums) { visibleAlbums.map { it.first } }
     Column(Modifier.fillMaxSize()) {
-        if (selected.isNotEmpty()) SelectionHeader(
+        if (selecting || selected.isNotEmpty()) SelectionHeader(
             selectedCount = selected.size,
             totalCount = visibleAlbums.size,
             onSelectAll = {
                 if (selected.size == visibleAlbums.size) selected.toList().forEach(onToggleSelection)
                 else visibleAlbums.filterNot { it.first in selected }.forEach { onToggleSelection(it.first) }
             },
-            onCancel = { selected.toList().forEach(onToggleSelection) },
+            onCancel = { selecting = false; selected.toList().forEach(onToggleSelection) },
         ) else SecureToolbar("Secure albums", action = {
-            IconButton(onClick = { searchOpen = !searchOpen }) { Icon(Icons.Outlined.Search, "Search secure albums") }
+            IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) { Icon(Icons.Outlined.Search, "Search secure albums") }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Album options") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Select albums") }, onClick = { menu = false; visibleAlbums.firstOrNull()?.let { onToggleSelection(it.first) } })
+                    DropdownMenuItem(text = { Text("Select albums") }, enabled = visibleAlbums.isNotEmpty(), onClick = { menu = false; selecting = true })
                     DropdownMenuItem(text = { Text("Sort: $sortMode") }, onClick = { menu = false; sortDialog = true })
                     DropdownMenuItem(text = { Text("Choose essential albums") }, onClick = { menu = false; essentialDialog = true })
                     DropdownMenuItem(text = { Text(if (showEssential) "Show all albums" else "Show essential albums") }, onClick = {
@@ -1918,7 +1936,7 @@ private fun SecureAlbums(
                 }
             }
         })
-        AnimatedVisibility(searchOpen && selected.isEmpty()) {
+        AnimatedVisibility(searchOpen && !selecting && selected.isEmpty()) {
             OutlinedTextField(query, { query = it }, label = { Text("Search albums") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
         }
         if (items.isEmpty()) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("No secure albums", color = VaultSecondary) }
@@ -1930,20 +1948,23 @@ private fun SecureAlbums(
             verticalArrangement = Arrangement.spacedBy(18.dp),
             modifier = Modifier.pinchToResizeGrid(albumColumns, 1, 3, albumGridState, semanticExtremes = true) { columns ->
                 preferences.edit().putInt("grid_columns", columns).apply()
-            },
+            }.slideSelectGrid(albumGridState, orderedIds, selected, onSelectionSet),
         ) {
             items(visibleAlbums, key = { it.first }) { (name, albumItems) ->
                 val coverId = preferences.getString("cover_$name", null)
                 val cover = albumItems.firstOrNull { it.id == coverId } ?: albumItems.first()
-                val interaction = Modifier.combinedClickable(
-                    onClick = { if (selected.isNotEmpty()) onToggleSelection(name) else onOpen(name) },
-                    onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onToggleSelection(name) },
+                val interaction = Modifier.semantics {
+                    this.selected = name in selected
+                    onLongClick(if (name in selected) "Deselect" else "Select") { onToggleSelection(name); true }
+                }.combinedClickable(
+                    onClick = { if (selecting || selected.isNotEmpty()) onToggleSelection(name) else onOpen(name) },
+                    onLongClick = null,
                 )
                 if (listMode) {
                     Row(interaction.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(104.dp).clip(RoundedCornerShape(18.dp)).background(VaultSurface), contentAlignment = Alignment.Center) {
                             SecureTile(cover, interactive = false, onOpen = {})
-                            if (selected.isEmpty()) IconButton(
+                            if (!selecting && selected.isEmpty()) IconButton(
                                 onClick = { selectedAlbum = name },
                                 modifier = Modifier.align(Alignment.TopEnd).padding(5.dp).clip(RoundedCornerShape(18.dp)).background(Color(0x99000000)),
                             ) { Icon(Icons.Outlined.MoreVert, "Album actions", tint = Color.White) }
@@ -1963,7 +1984,7 @@ private fun SecureAlbums(
                     Column(interaction) {
                         Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(20.dp)).background(VaultSurface), contentAlignment = Alignment.Center) {
                             SecureTile(cover, interactive = false, onOpen = {})
-                            if (selected.isEmpty()) IconButton(
+                            if (!selecting && selected.isEmpty()) IconButton(
                                 onClick = { selectedAlbum = name },
                                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).clip(RoundedCornerShape(18.dp)).background(Color(0x99000000)),
                             ) { Icon(Icons.Outlined.MoreVert, "Album actions", tint = Color.White) }
@@ -2158,7 +2179,7 @@ private fun SecureMenuSheet(
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
             SecureMenuAction(Icons.Outlined.LocationOn, "Locations", onLocations)
-            SecureMenuAction(Icons.Outlined.FolderShared, "Shared\nalbums", onShared)
+            SecureMenuAction(Icons.Outlined.FolderShared, "Share media", onShared)
             SecureMenuAction(Icons.Outlined.Delete, "Recycle bin", onTrash)
             SecureMenuAction(Icons.Outlined.Settings, "Settings", onSettings)
         }
@@ -2192,7 +2213,6 @@ private fun secureCollectionItems(items: List<SecureItem>, collection: String?):
     "Locations" -> items.filter { it.latitude != null && it.longitude != null }
     // Secure duplicate eligibility is resolved asynchronously by exactDuplicateItems().
     "Clean out" -> emptyList()
-    "Shared albums" -> items
     else -> items
 }
 
@@ -2262,7 +2282,7 @@ private fun SecureNav(
     onClick: () -> Unit,
 ) {
     val color = if (selected) VaultPrimary else VaultSecondary
-    Column(Modifier.width(84.dp).clip(RoundedCornerShape(18.dp)).clickable(onClick = onClick).padding(vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.width(84.dp).clip(RoundedCornerShape(18.dp)).semantics { this.selected = selected }.clickable(role = androidx.compose.ui.semantics.Role.Tab, onClick = onClick).padding(vertical = 7.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Icon(if (selected) selectedIcon else icon, text, Modifier.size(29.dp), tint = color)
         Text(text, color = color, style = MaterialTheme.typography.labelLarge, maxLines = 1)
     }
@@ -2289,6 +2309,10 @@ private fun SecureViewer(
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
+    fun runTransfer(action: () -> Unit) {
+        val activity = context as? SecureGalleryActivity
+        if (activity == null) action() else activity.runTransferWithNotificationPermission(action)
+    }
     val approvedApps = remember(item.mimeType) {
         val store = ApprovedPlayerStore(context)
         store.packages().mapNotNull { packageName ->
@@ -2357,7 +2381,11 @@ private fun SecureViewer(
         (context as? SecureGalleryActivity)?.applyViewerImmersive(!chromeVisible)
     }
     DisposableEffect(Unit) {
-        onDispose { (context as? SecureGalleryActivity)?.applyViewerImmersive(false) }
+        onDispose {
+            (context as? SecureGalleryActivity)?.applyViewerImmersive(
+                context.getSharedPreferences("gallery-settings", 0).getBoolean("full_screen_scroll", false)
+            )
+        }
     }
     LaunchedEffect(item.id, item.isVideo, motionPhoto?.file, motionPhotoPlaying) {
         inlinePlayer.stop()
@@ -2493,8 +2521,8 @@ private fun SecureViewer(
                 IconButton(onClick = { more = true }) { Icon(Icons.Outlined.MoreVert, "More options", tint = Color.White) }
                 DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
                     DropdownMenuItem(text = { Text("Details") }, onClick = { more = false; details = true })
-                    DropdownMenuItem(text = { Text("Copy to Gallery") }, onClick = { more = false; onCopyOut("") })
-                    DropdownMenuItem(text = { Text("Move to Gallery") }, onClick = { more = false; onMoveOut("") })
+                    DropdownMenuItem(text = { Text("Copy to Gallery") }, onClick = { more = false; publicTransferMove = false })
+                    DropdownMenuItem(text = { Text("Move to Gallery") }, onClick = { more = false; publicTransferMove = true })
                     if (item.isVideo) DropdownMenuItem(text = { Text("Open in Video player") }, onClick = {
                         more = false
                         onPlay(item)
@@ -2517,7 +2545,12 @@ private fun SecureViewer(
                         text = { Text(if (item.storagePolicy == SecureStoragePolicy.ENCRYPTED) "Use locked-only storage" else "Encrypt this item") },
                         onClick = {
                             more = false
-                            viewModel.convertStoragePolicy(listOf(item), if (item.storagePolicy == SecureStoragePolicy.ENCRYPTED) SecureStoragePolicy.LOCKED_ONLY else SecureStoragePolicy.ENCRYPTED)
+                            runTransfer {
+                                viewModel.convertStoragePolicy(
+                                    listOf(item),
+                                    if (item.storagePolicy == SecureStoragePolicy.ENCRYPTED) SecureStoragePolicy.LOCKED_ONLY else SecureStoragePolicy.ENCRYPTED,
+                                )
+                            }
                         },
                     )
                     if (item.isVideo) DropdownMenuItem(text = { Text("Create GIF") }, onClick = {
@@ -2675,7 +2708,7 @@ private fun SecureViewer(
     )
     if (deleteWarning) AlertDialog(
         onDismissRequest = { deleteWarning = false }, title = { Text("Move to recycle bin?") },
-        text = { Text("The secure item can be restored for 30 days, then it is removed automatically.") },
+        text = { Text("The secure item can be restored until it is permanently deleted from the Recycle bin.") },
         dismissButton = { TextButton(onClick = { deleteWarning = false }) { Text("Cancel") } },
         confirmButton = { TextButton(onClick = { deleteWarning = false; onDelete() }) { Text("Move") } },
     )
@@ -2846,21 +2879,53 @@ private fun SecureDetailsSheet(item: SecureItem, onDismiss: () -> Unit, onEdit: 
 @Composable
 private fun SecurePhotoEditor(item: SecureItem, viewModel: SecureGalleryViewModel, launchMode: EditorLaunchMode, onBack: () -> Unit, onSaved: () -> Unit) {
     val state by viewModel.state.collectAsStateWithLifecycle()
-    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, item.id) { value = viewModel.previewImage(item, Int.MAX_VALUE) }
-    PhotoEditorScreen(item.name, bitmap, state.busy, onBack, launchMode, "secure://${item.id}") { edited, mode, exportOptions ->
-        viewModel.saveEditedImage(item, edited, replaceOriginal = mode == EditorSaveMode.REPLACE, exportOptions = exportOptions)
-        onSaved()
+    val context = LocalContext.current
+    var error by remember(item.id) { mutableStateOf<String?>(null) }
+    var loadFailed by remember(item.id) { mutableStateOf(false) }
+    val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, item.id) {
+        value = viewModel.previewImage(item, Int.MAX_VALUE)
+        loadFailed = value == null
     }
+    if (loadFailed) {
+        PhotoEditorLoadError(onBack)
+        return
+    }
+    PhotoEditorScreen(item.name, bitmap, state.busy, onBack, launchMode, "secure://${item.id}") { edited, exportOptions ->
+        viewModel.saveEditedImage(item, edited, exportOptions) { result ->
+            result.onSuccess {
+                android.widget.Toast.makeText(context, "Secure copy saved. Original unchanged.", android.widget.Toast.LENGTH_SHORT).show()
+                onSaved()
+            }.onFailure { error = it.message ?: "Could not save the secure copy" }
+        }
+    }
+    SecureEditSaveError(error) { error = null }
 }
 
 @Composable
 private fun SecureVideoEditor(item: SecureItem, viewModel: SecureGalleryViewModel, onBack: () -> Unit, onSaved: () -> Unit) {
     val context = LocalContext.current
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    var error by remember(item.id) { mutableStateOf<String?>(null) }
     val sourceUri = remember(item.id) { SecureMediaProvider.uri(context, item) }
-    VideoEditorScreen(item.name, sourceUri, item.durationMs, accent = VaultSecure, onBack = onBack, projectSource = "secure://${item.id}") { output, result, mode ->
-        viewModel.saveEditedVideo(item, output, result.width, result.height, result.durationMs, replaceOriginal = mode == VideoEditorSaveMode.REPLACE)
-        onSaved()
+    VideoEditorScreen(item.name, sourceUri, item.durationMs, accent = VaultSecure, onBack = onBack, projectSource = "secure://${item.id}", saving = state.busy) { output, result ->
+        viewModel.saveEditedVideo(item, output, result.width, result.height, result.durationMs) { saved ->
+            saved.onSuccess {
+                android.widget.Toast.makeText(context, "Secure copy saved. Original unchanged.", android.widget.Toast.LENGTH_SHORT).show()
+                onSaved()
+            }.onFailure { error = it.message ?: "Could not save the secure copy" }
+        }
     }
+    SecureEditSaveError(error) { error = null }
+}
+
+@Composable
+private fun SecureEditSaveError(message: String?, onDismiss: () -> Unit) {
+    if (message != null) AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Couldn't save copy") },
+        text = { Text(message) },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("OK") } },
+    )
 }
 
 @Composable
@@ -2979,9 +3044,7 @@ private fun SecureVideo(
 private fun launchApprovedSecureApp(context: Context, viewModel: SecureGalleryViewModel, item: SecureItem, packageName: String) {
     val store = ApprovedPlayerStore(context)
     if (!store.isApproved(packageName)) return viewModel.reportError("Approve this app in Secure settings first")
-    val uri = SecureMediaProvider.uri(context, item)
-    viewModel.authorizeExternalAccess(store.accessDurationMs())
-    context.grantUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    val uri = viewModel.playbackUri(item, packageName, store.accessDurationMs()) ?: return
     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(uri, item.mimeType)
         setPackage(packageName)
@@ -3001,11 +3064,11 @@ private fun launchApprovedSecureApp(context: Context, viewModel: SecureGalleryVi
         else -> null
     }
     if (intent == null) {
-        context.revokeUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        com.danyal.vaultgallery.security.SecureAccessSession.revokePlayback()
         viewModel.reportError("${runCatching { context.packageManager.getApplicationLabel(context.packageManager.getApplicationInfo(packageName, 0)) }.getOrDefault("This app")} does not accept ${if (item.isVideo) "videos" else "images"}")
     } else runCatching { context.startActivity(intent) }
         .onFailure {
-            context.revokeUriPermission(packageName, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            com.danyal.vaultgallery.security.SecureAccessSession.revokePlayback()
             viewModel.reportError("The approved app could not open this media")
         }
 }
@@ -3019,6 +3082,10 @@ private fun SecureSettings(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    fun runTransfer(action: () -> Unit) {
+        val activity = context as? SecureGalleryActivity
+        if (activity == null) action() else activity.runTransferWithNotificationPermission(action)
+    }
     var resetPrompt by remember { mutableStateOf(false) }
     var changePrompt by remember { mutableStateOf(false) }
     var recoveryPrompt by remember { mutableStateOf(false) }
@@ -3097,6 +3164,7 @@ private fun SecureSettings(
             restorePrompt = true
         }
     }
+    BackHandler(diagnosticsOpen || transferHistoryOpen) { if (diagnosticsOpen) diagnosticsOpen = false else transferHistoryOpen = false }
     if (diagnosticsOpen) {
         DeviceDiagnosticsScreen(onBack = { diagnosticsOpen = false })
         return
@@ -3246,7 +3314,7 @@ private fun SecureSettings(
                 }
                 Box {
                     val durationLabel = when (playerStore.accessDurationMs()) { 60_000L -> "1 minute"; 5 * 60_000L -> "5 minutes"; 30 * 60_000L -> "30 minutes"; 60 * 60_000L -> "1 hour"; else -> "15 minutes" }
-                    SecureSettingLink("Access after leaving Gallery", durationLabel) { playerDurationMenu = true }
+                    SecureSettingLink("Maximum playback access", durationLabel) { playerDurationMenu = true }
                     DropdownMenu(expanded = playerDurationMenu, onDismissRequest = { playerDurationMenu = false }) {
                         listOf(60_000L to "1 minute", 5 * 60_000L to "5 minutes", 15 * 60_000L to "15 minutes", 30 * 60_000L to "30 minutes", 60 * 60_000L to "1 hour").forEach { (duration, label) ->
                             DropdownMenuItem(text = { Text(label) }, onClick = { playerStore.setAccessDurationMs(duration); playerDurationMenu = false })
@@ -3266,7 +3334,7 @@ private fun SecureSettings(
                         "${formatter.format(java.util.Date(event.timestampMs))}  ${if (event.allowed) "Allowed" else "Blocked"}  $label"
                     }
                 }
-                Text("Lock now immediately revokes future reads. An external app may retain media it has already buffered or copied.", color = VaultSecondary, style = MaterialTheme.typography.bodySmall)
+                Text("Only the opened item stays available after leaving. Returning to Secure Gallery, selecting Lock now or reaching the time limit ends access. Apps can retain media already buffered or copied.", color = VaultSecondary, style = MaterialTheme.typography.bodySmall)
             }
         }
         Card(colors = CardDefaults.cardColors(containerColor = VaultSurface), shape = RoundedCornerShape(28.dp), modifier = Modifier.fillMaxWidth().padding(10.dp)) {
@@ -3287,6 +3355,7 @@ private fun SecureSettings(
                 Text("Shared Gallery behavior", style = MaterialTheme.typography.titleLarge)
                 SecureSettingSwitch("Full screen scrolling", "Use immersive edge-to-edge viewing in both galleries", fullScreen, true) {
                     fullScreen = it; galleryPrefs.edit().putBoolean("full_screen_scroll", it).apply()
+                    (context as? SecureGalleryActivity)?.applyViewerImmersive(it)
                 }
                 SecureSettingSwitch("Open videos in Video Player", "Use the standalone player when requested", externalPlayer, true) {
                     externalPlayer = it; galleryPrefs.edit().putBoolean("external_player", it).apply()
@@ -3456,7 +3525,7 @@ private fun SecureSettings(
             confirmButton = { TextButton(onClick = {
                 val targetItems = state.items.filter { it.storagePolicy != target }
                 storageConversion = null
-                viewModel.convertStoragePolicy(targetItems, target)
+                runTransfer { viewModel.convertStoragePolicy(targetItems, target) }
             }) { Text("Convert") } },
         )
     }
@@ -3590,10 +3659,10 @@ private fun SecureSettings(
         },
     )
     if (resetPrompt) AlertDialog(
-        onDismissRequest = { resetPrompt = false; typed = "" }, title = { Text("Reset encrypted vault?") },
+        onDismissRequest = { resetPrompt = false; typed = "" }, title = { Text("Delete everything in Secure Gallery?") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("All encrypted media and keys will be lost. Type DELETE to confirm.")
+                Text("This permanently deletes encrypted and locked-only media, including recovered files and the Secure recycle bin. Save a separate backup first. Type DELETE to confirm.")
                 OutlinedTextField(typed, { typed = it }, label = { Text("DELETE") }, singleLine = true)
             }
         },
@@ -3604,24 +3673,13 @@ private fun SecureSettings(
 
 @Composable
 private fun SecureSettingSwitch(title: String, subtitle: String, checked: Boolean, enabled: Boolean, onChecked: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().toggleable(checked, enabled, androidx.compose.ui.semantics.Role.Switch, onValueChange = onChecked)
+        .heightIn(min = 48.dp).padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(subtitle, color = VaultSecondary, style = MaterialTheme.typography.bodyMedium)
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = onChecked,
-            enabled = enabled,
-            modifier = Modifier.semantics {
-                contentDescription = title
-                stateDescription = when {
-                    !enabled -> if (checked) "On, unavailable" else "Off, unavailable"
-                    checked -> "On"
-                    else -> "Off"
-                }
-            },
-        )
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
@@ -3666,12 +3724,13 @@ private fun secureLauncherComponent(context: Context): ComponentName = Component
 private fun SecureTrashScreen(state: SecureGalleryState, viewModel: SecureGalleryViewModel, onBack: () -> Unit) {
     var selected by remember { mutableStateOf<SecureItem?>(null) }
     var emptyPrompt by remember { mutableStateOf(false) }
+    var permanentPrompt by remember { mutableStateOf(false) }
     val columns = remember { mutableIntStateOf(4) }
     Column(Modifier.fillMaxSize()) {
         SecureToolbar("Recycle bin", onBack) {
             if (state.trashItems.isNotEmpty()) TextButton(onClick = { emptyPrompt = true }) { Text("Empty") }
         }
-        Text("Items are deleted automatically after 30 days.", color = VaultSecondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+        Text("Items stay here until you permanently delete them.", color = VaultSecondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
         if (state.trashItems.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Recycle bin is empty", color = VaultSecondary) }
         } else {
@@ -3685,12 +3744,19 @@ private fun SecureTrashScreen(state: SecureGalleryState, viewModel: SecureGaller
         }
     }
     selected?.let { item ->
+        val dismiss = { selected = null; permanentPrompt = false }
         AlertDialog(
-            onDismissRequest = { selected = null },
-            title = { Text(item.name) },
-            text = { Text("Restore this secure item or delete it permanently?") },
-            dismissButton = { TextButton(onClick = { selected = null; viewModel.deletePermanently(item) }) { Text("Delete permanently", color = MaterialTheme.colorScheme.error) } },
-            confirmButton = { TextButton(onClick = { selected = null; viewModel.restore(item) }) { Text("Restore") } },
+            onDismissRequest = dismiss,
+            title = { Text(if (permanentPrompt) "Delete permanently?" else item.name) },
+            text = {
+                if (permanentPrompt) Text("This removes ${item.name} from Secure Gallery. This cannot be undone.")
+                else TextButton(onClick = { permanentPrompt = true }) { Text("Delete permanently", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+            confirmButton = {
+                if (permanentPrompt) TextButton(onClick = { dismiss(); viewModel.deletePermanently(item) }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                else TextButton(onClick = { dismiss(); viewModel.restore(item) }) { Text("Restore") }
+            },
         )
     }
     if (emptyPrompt) AlertDialog(

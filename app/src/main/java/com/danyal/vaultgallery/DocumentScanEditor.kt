@@ -135,6 +135,7 @@ internal fun DocumentScanEditor(
     onSave: (Bitmap) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val display = rememberPhotoDisplay(bitmap)
     var quad by remember(bitmap) { mutableStateOf(DocumentQuad.Inset) }
     var tone by remember { mutableStateOf(DocumentTone.COLOR) }
     var detecting by remember(bitmap) { mutableStateOf(bitmap != null) }
@@ -226,9 +227,9 @@ internal fun DocumentScanEditor(
             contentAlignment = Alignment.Center,
         ) {
             val source = bitmap
-            if (source != null) {
+            if (source != null && display != null) {
                 Image(
-                    source.asImageBitmap(),
+                    display.asImageBitmap(),
                     title,
                     Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit,
@@ -283,7 +284,7 @@ internal fun DocumentScanEditor(
                         (corner.y + gapPx).coerceAtMost((viewport.height - loupePx - 6f).coerceAtLeast(6f))
                     }
                     DocumentCornerLoupe(
-                        source = source,
+                        source = display,
                         normalizedPoint = quad.points[activeHandle],
                         modifier = Modifier
                             .align(Alignment.TopStart)

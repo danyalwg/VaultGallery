@@ -4,6 +4,9 @@ import com.danyal.vaultgallery.data.GalleryMedia
 import com.danyal.vaultgallery.data.GalleryAlbum
 import com.danyal.vaultgallery.security.SecureItem
 import java.util.Locale
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -16,6 +19,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -33,6 +40,10 @@ internal enum class MediaSort(val label: String) {
 }
 
 internal fun mediaSortFrom(value: String?): MediaSort = runCatching { MediaSort.valueOf(value.orEmpty()) }.getOrDefault(MediaSort.NEWEST)
+
+internal fun <T> groupByCaptureDay(
+    items: List<T>, zone: ZoneId, timestamp: (T) -> Long,
+): Map<LocalDate, List<T>> = items.groupBy { Instant.ofEpochMilli(timestamp(it)).atZone(zone).toLocalDate() }
 
 /** Camera is a navigation anchor, not a sort mode: keep it first under every album sort. */
 internal fun List<GalleryAlbum>.withCameraFirst(): List<GalleryAlbum> = sortedWith(
@@ -69,6 +80,7 @@ internal fun List<SecureItem>.sortedSecureByPreference(sort: MediaSort): List<Se
 
 @Composable
 internal fun MediaSortDialog(selected: MediaSort, onSelect: (MediaSort) -> Unit, onDismiss: () -> Unit) {
+    var pending by remember(selected) { mutableStateOf(selected) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Sort media") },
@@ -76,15 +88,16 @@ internal fun MediaSortDialog(selected: MediaSort, onSelect: (MediaSort) -> Unit,
             Column {
                 MediaSort.entries.forEach { option ->
                     Row(
-                        Modifier.fillMaxWidth().clickable { onSelect(option) }.padding(horizontal = 4.dp, vertical = 13.dp),
+                        Modifier.fillMaxWidth().clickable { pending = option }.padding(horizontal = 4.dp, vertical = 13.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(option.label, modifier = Modifier.weight(1f))
-                        if (option == selected) Icon(Icons.Outlined.Check, "Selected")
+                        if (option == pending) Icon(Icons.Outlined.Check, "Selected")
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = { TextButton(onClick = { onSelect(pending) }) { Text("Done") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

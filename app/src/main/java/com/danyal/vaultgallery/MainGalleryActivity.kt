@@ -40,12 +40,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -176,11 +175,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.text.style.TextAlign
@@ -193,7 +191,10 @@ import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.work.WorkManager
 import com.danyal.vaultgallery.editor.PhotoPreset
 import com.danyal.vaultgallery.editor.PhotoPresetStore
@@ -222,6 +223,8 @@ import com.danyal.vaultgallery.ui.VaultSurface
 import com.danyal.vaultgallery.ui.VaultTheme
 import com.danyal.vaultgallery.ui.LocalVaultMotion
 import java.text.SimpleDateFormat
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
@@ -230,6 +233,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.channels.awaitClose
+
+private fun SmartAlbumRule.galleryBucketId() = -4_000_000_000L - kotlin.math.abs(id.hashCode().toLong())
 
 private fun mediaKindSummary(media: List<GalleryMedia>): String {
     val images = media.count { it.kind == MediaKind.IMAGE }
@@ -452,11 +460,45 @@ internal fun Modifier.pinchToResizeGrid(
 }
 
 class MainGalleryActivity : ComponentActivity() {
+    internal var onVolumeUp: (() -> Unit)? = null
+    private var returningFromHome = false
+    private var browseSession by mutableIntStateOf(0)
+    internal var preserveSession = false
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.isVolumeUpPress()) onVolumeUp?.invoke()
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onUserLeaveHint() {
+        returningFromHome = true
+        super.onUserLeaveHint()
+    }
+
+    override fun onStop() {
+        if (returningFromHome && !isChangingConfigurations && !preserveSession &&
+            intent.action == Intent.ACTION_MAIN && !intent.hasExtra("collection")) {
+            galleryViewModel.clearSelection()
+            browseSession++
+        }
+        returningFromHome = false
+        super.onStop()
+    }
+
+    private var picturesReadyReported = false
+
+    internal fun reportFirstPicturesThumbnail() {
+        if (picturesReadyReported) return
+        picturesReadyReported = true
+        window.decorView.post { if (!isDestroyed) reportFullyDrawn() }
+    }
     private val galleryViewModel by viewModels<GalleryViewModel>()
     private val launchIntentState = mutableStateOf<Intent?>(null)
     private var approvedMediaMutation: (() -> Unit)? = null
     private var declinedMediaMutation: (() -> Unit)? = null
-    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val notificationPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) Toast.makeText(this, "Transfer is running. Enable notifications in Android settings to track it outside the app.", Toast.LENGTH_LONG).show()
+    }
     private val mediaActionLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             runCatching { approvedMediaMutation?.invoke() }
@@ -488,10 +530,25 @@ class MainGalleryActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        launchIntentState.value = intent
-        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                callbackFlow {
+                    val observer = object : android.database.ContentObserver(android.os.Handler(mainLooper)) {
+                        override fun onChange(selfChange: Boolean) { trySend(Unit) }
+                    }
+                    val resolver = contentResolver
+                    runCatching {
+                        resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer)
+                        resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, observer)
+                    }
+                    awaitClose { runCatching { resolver.unregisterContentObserver(observer) } }
+                }.debounce(750).collect {
+                    galleryViewModel.refreshIfChanged()
+                    MessagingAlbumRefresh.request(this@MainGalleryActivity)
+                }
+            }
         }
+        launchIntentState.value = intent
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -499,12 +556,17 @@ class MainGalleryActivity : ComponentActivity() {
         applyFullScreenPreference()
         setContent {
             VaultTheme {
-                PublicGalleryApp(
-                    galleryViewModel,
-                    this,
-                    launchIntentState.value?.getStringExtra("collection"),
-                    launchIntentState.value,
-                )
+                androidx.compose.runtime.key(browseSession) {
+                    val grids = remember { mutableMapOf<String, LazyGridState>() }
+                    androidx.compose.runtime.CompositionLocalProvider(LocalBrowseGrids provides grids) {
+                        PublicGalleryApp(
+                            galleryViewModel,
+                            this,
+                            launchIntentState.value?.getStringExtra("collection"),
+                            launchIntentState.value,
+                        )
+                    }
+                }
             }
         }
     }
@@ -517,8 +579,10 @@ class MainGalleryActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        MessagingAlbumRefresh.request(this)
+        returningFromHome = false
         applyFullScreenPreference()
-        galleryViewModel.refresh()
+        galleryViewModel.refreshIfChanged()
     }
 
     fun applyFullScreenPreference(enabled: Boolean = getSharedPreferences("gallery-settings", 0).getBoolean("full_screen_scroll", false)) {
@@ -546,8 +610,7 @@ class MainGalleryActivity : ComponentActivity() {
             else -> "*/*"
         }
         val result = Intent().apply {
-            data = items.first().uri
-            type = resultType
+            setDataAndType(items.first().uri, resultType)
             clipData = android.content.ClipData.newUri(contentResolver, items.first().name, items.first().uri).also { clip ->
                 items.drop(1).forEach { item ->
                     clip.addItem(android.content.ClipData.Item(item.uri))
@@ -678,46 +741,30 @@ class MainGalleryActivity : ComponentActivity() {
         }
     }
 
-    internal fun saveEditedPhoto(media: GalleryMedia, bitmap: android.graphics.Bitmap, mode: EditorSaveMode, exportOptions: PhotoExportOptions? = null, onFinished: (Result<Uri>) -> Unit) {
-        val write: () -> Unit = {
-            lifecycleScope.launch {
-                val result = withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (mode == EditorSaveMode.COPY) saveEditedBitmap(this@MainGalleryActivity, bitmap, media, exportOptions)
-                        else overwriteEditedBitmap(this@MainGalleryActivity, bitmap, media)
-                    }
+    internal fun saveEditedPhoto(media: GalleryMedia, bitmap: android.graphics.Bitmap, exportOptions: PhotoExportOptions? = null, onFinished: (Result<Uri>) -> Unit) {
+        lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching { saveEditedBitmap(this@MainGalleryActivity, bitmap, media, exportOptions) }
                 }
+            } finally {
                 bitmap.recycle()
-                onFinished(result)
             }
+            onFinished(result)
         }
-        if (mode == EditorSaveMode.REPLACE && Build.VERSION.SDK_INT >= 30 && media.bucketId != Long.MIN_VALUE) {
-            requestWriteAccess(listOf(media.uri), onDenied = {
-                bitmap.recycle()
-                onFinished(Result.failure(IllegalStateException("Save cancelled")))
-            }, mutation = write)
-        } else write()
     }
 
-    internal fun saveEditedVideo(media: GalleryMedia, file: java.io.File, mode: VideoEditorSaveMode, onFinished: (Result<Uri>) -> Unit) {
-        val write: () -> Unit = {
-            lifecycleScope.launch {
-                val result = withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (mode == VideoEditorSaveMode.COPY) saveExportedVideoToGallery(this@MainGalleryActivity, file, media)
-                        else overwriteExportedVideo(this@MainGalleryActivity, file, media)
-                    }
+    internal fun saveEditedVideo(media: GalleryMedia, file: java.io.File, onFinished: (Result<Uri>) -> Unit) {
+        lifecycleScope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    runCatching { saveExportedVideoToGallery(this@MainGalleryActivity, file, media) }
                 }
+            } finally {
                 file.delete()
-                onFinished(result)
             }
+            onFinished(result)
         }
-        if (mode == VideoEditorSaveMode.REPLACE && Build.VERSION.SDK_INT >= 30 && media.bucketId != Long.MIN_VALUE) {
-            requestWriteAccess(listOf(media.uri), onDenied = {
-                file.delete()
-                onFinished(Result.failure(IllegalStateException("Save cancelled")))
-            }, mutation = write)
-        } else write()
     }
 
     fun updateLocation(items: List<GalleryMedia>, latitude: Double, longitude: Double) {
@@ -741,8 +788,10 @@ class MainGalleryActivity : ComponentActivity() {
     fun transferMediaToAlbum(items: List<GalleryMedia>, targetAlbum: String, move: Boolean) {
         if (items.isEmpty()) return
         val enqueue = {
-            MediaTransferCoordinator.enqueuePublic(this, items, sanitizeAlbumName(targetAlbum), move)
-            Toast.makeText(this, "${if (move) "Move" else "Copy"} started in the background", Toast.LENGTH_SHORT).show()
+            runTransferWithNotificationPermission {
+                MediaTransferCoordinator.enqueuePublic(this, items, targetAlbum, move)
+                Toast.makeText(this, "${if (move) "Move" else "Copy"} started in the background", Toast.LENGTH_SHORT).show()
+            }
         }
         if (move) requestWriteAccess(items.map { it.uri }, mutation = enqueue) else enqueue()
     }
@@ -754,8 +803,27 @@ class MainGalleryActivity : ComponentActivity() {
         sourceFolderCount: Int = 0,
     ) {
         if (uris.isEmpty()) return
-        val launch = { launchSecureImport(this, ArrayList(uris), move, sourceKind, sourceFolderCount) }
+        val launch = {
+            runTransferWithNotificationPermission {
+                launchSecureImport(this, ArrayList(uris), move, sourceKind, sourceFolderCount)
+            }
+        }
         if (move) requestWriteAccess(uris, mutation = launch) else launch()
+    }
+
+    private fun runTransferWithNotificationPermission(action: () -> Unit) {
+        // Enqueue the operation before opening Android's permission UI. Holding this action
+        // across a system dialog is unsafe because the Activity can be recreated first.
+        action()
+        if (Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val preferences = getSharedPreferences("gallery-settings", MODE_PRIVATE)
+        if (preferences.getBoolean("post_notifications_request_attempted", false)) return
+        preferences.edit().putBoolean("post_notifications_request_attempted", true).apply()
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     private fun requestWriteAccess(uris: List<Uri>, onDenied: (() -> Unit)? = null, mutation: () -> Unit) {
@@ -797,16 +865,28 @@ private fun PublicGalleryApp(
     var viewerItems by remember { mutableStateOf<List<GalleryMedia>>(emptyList()) }
     var editor by remember { mutableStateOf<GalleryMedia?>(null) }
     var editorLaunchMode by remember { mutableStateOf(EditorLaunchMode.STANDARD) }
-    val externalLaunch = launchIntent?.action in setOf(
+    val externalLaunch = (launchIntent?.action in setOf(
         Intent.ACTION_VIEW,
         Intent.ACTION_EDIT,
         MediaStore.ACTION_REVIEW,
         "com.android.camera.action.REVIEW",
-    ) || mediaPickerLaunch
+    ) && initialCollection == null) || mediaPickerLaunch
+    val directEditLaunch = launchIntent?.action == Intent.ACTION_EDIT
     var handledLaunchUri by remember(launchIntent) { mutableStateOf<String?>(null) }
     var creativeRequest by remember { mutableStateOf<CreativeRequest?>(null) }
+    var creationPicker by remember { mutableStateOf<CreativeRequest?>(null) }
+    androidx.compose.runtime.SideEffect {
+        activity.preserveSession = editor != null || creativeRequest != null || creationPicker != null ||
+            externalLaunch || state.selectedIds.isNotEmpty()
+    }
+    fun startCreation(type: CreationType, media: List<GalleryMedia>, preselected: Boolean) {
+        val request = CreativeRequest(type, media)
+        if (preselected && media.isNotEmpty() && media.size <= type.selectionLimit) creativeRequest = request
+        else creationPicker = request
+    }
     var settings by remember { mutableStateOf(false) }
     var allAlbums by remember { mutableStateOf(false) }
+    var searchAllAlbums by remember { mutableStateOf(false) }
     var albumFilter by remember { mutableStateOf<Set<Long>?>(null) }
     var virtualAlbumFilter by remember { mutableStateOf<Set<Long>?>(null) }
     var virtualAlbumTitle by remember { mutableStateOf<String?>(null) }
@@ -815,13 +895,23 @@ private fun PublicGalleryApp(
     var messagingSourceOpen by remember { mutableStateOf<MessagingSource?>(null) }
     var messagingChatOpen by remember { mutableStateOf<GalleryAlbum?>(null) }
     var messagingVersion by remember { mutableIntStateOf(0) }
+    DisposableEffect(activity) {
+        val status = activity.getSharedPreferences("messaging-index-status", 0)
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key.endsWith(".updated")) {
+                messagingVersion++
+                MessagingAlbumRefresh.request(activity)
+            }
+        }
+        status.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { status.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
     var messagingModes by remember {
         mutableStateOf(MessagingSource.entries.associateWith(activity::messagingOrganizationMode))
     }
-    var resumeStateApplied by remember { mutableStateOf(initialCollection != null || mediaPickerLaunch) }
     var albumOpenedFromAll by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    var searchOpen by remember { mutableStateOf(false) }
+    var query by remember(albumFilter, virtualAlbumId, messagingChatOpen, tab) { mutableStateOf("") }
+    var searchOpen by remember(albumFilter, virtualAlbumId, messagingChatOpen, tab) { mutableStateOf(false) }
     var kindFilter by remember { mutableStateOf<MediaKind?>(null) }
     var favouriteOnly by remember { mutableStateOf(false) }
     var trashOpen by remember { mutableStateOf(false) }
@@ -849,16 +939,38 @@ private fun PublicGalleryApp(
     ) { messagingVersion++ }
 
     LaunchedEffect(launchIntent) {
+        val shortcutBuckets = launchIntent?.getLongArrayExtra("album_buckets")
+        if (shortcutBuckets != null && shortcutBuckets.isNotEmpty() && initialCollection != null) {
+            tab = PublicTab.ALBUMS
+            albumFilter = shortcutBuckets.toSet()
+            allAlbums = false
+            messagingSourceOpen = null
+            messagingChatOpen = null
+            virtualAlbumFilter = null
+            virtualAlbumTitle = null
+            virtualAlbumId = null
+            auxiliaryScreen = null
+            viewer = null
+            settings = false
+            menuOpen = false
+            selectedAlbumIds = emptySet()
+            viewModel.clearSelection()
+        }
         if (isMediaPickerIntent(launchIntent)) {
             // MainGalleryActivity is singleTop so a picker request can arrive while a viewer,
             // editor, or nested collection from the previous task is still composed. A system
             // picker contract must always start in a clean, bounded selection surface.
             activity.restoreViewerOrientation()
+            query = ""
+            searchOpen = false
+            kindFilter = null
+            favouriteOnly = false
             viewer = null
             viewerItems = emptyList()
             editor = null
             storyItems = null
             creativeRequest = null
+            creationPicker = null
             settings = false
             trashOpen = false
             auxiliaryScreen = null
@@ -879,10 +991,7 @@ private fun PublicGalleryApp(
     LaunchedEffect(Unit) {
         val handled = HashSet<java.util.UUID>()
         var seeded = false
-        while (true) {
-            val work = withContext(Dispatchers.IO) {
-                WorkManager.getInstance(activity).getWorkInfosByTag(MediaTransferCoordinator.WORK_TAG).get()
-            }
+        WorkManager.getInstance(activity).getWorkInfosByTagFlow(MediaTransferCoordinator.WORK_TAG).collect { work ->
             if (!seeded) {
                 // onResume already loaded current media. Historical WorkManager records are a
                 // baseline, not newly completed transfers for this viewer session.
@@ -892,14 +1001,13 @@ private fun PublicGalleryApp(
                 val newlyFinished = work.filter { it.state.isFinished && handled.add(it.id) }
                 if (newlyFinished.isNotEmpty()) viewModel.refresh()
             }
-            delay(2_000)
         }
     }
     LaunchedEffect(state.media, viewer?.id) {
-        viewer?.let { current -> state.media.firstOrNull { it.id == current.id }?.let { refreshed -> viewer = refreshed } }
         if (viewerItems.isNotEmpty()) {
-            val refreshedById = state.media.associateBy(GalleryMedia::id)
-            viewerItems = viewerItems.mapNotNull { refreshedById[it.id] }
+            val refreshedByUri = state.media.associateBy(GalleryMedia::uri)
+            viewer = viewer?.let { current -> refreshedByUri[current.uri] ?: current }
+            viewerItems = viewerItems.mapNotNull { refreshedByUri[it.uri] ?: it.takeIf { entry -> entry.bucketId == Long.MIN_VALUE } }
         }
     }
     LaunchedEffect(state.loading, state.media, launchIntent) {
@@ -917,12 +1025,13 @@ private fun PublicGalleryApp(
             editor = item
         } else viewer = item
     }
-    BackHandler(menuOpen || creativeRequest != null || editor != null || viewer != null || storyItems != null || settings || trashOpen || auxiliaryScreen != null || allAlbums || messagingSourceOpen != null || messagingChatOpen != null || albumFilter != null || virtualAlbumFilter != null || state.selectedIds.isNotEmpty() || selectedAlbumIds.isNotEmpty()) {
+    BackHandler(menuOpen || creativeRequest != null || creationPicker != null || editor != null || viewer != null || storyItems != null || settings || trashOpen || auxiliaryScreen != null || allAlbums || messagingSourceOpen != null || messagingChatOpen != null || albumFilter != null || virtualAlbumFilter != null || state.selectedIds.isNotEmpty() || selectedAlbumIds.isNotEmpty()) {
         when {
             menuOpen -> menuOpen = false
             creativeRequest != null -> creativeRequest = null
-            editor != null -> editor = null
-            viewer != null -> { activity.restoreViewerOrientation(); viewer = null }
+            creationPicker != null -> creationPicker = null
+            editor != null -> if (directEditLaunch) activity.finish() else editor = null
+            viewer != null -> { activity.restoreViewerOrientation(); if (externalLaunch) activity.finish() else viewer = null }
             storyItems != null -> storyItems = null
             settings -> settings = false
             trashOpen -> trashOpen = false
@@ -947,6 +1056,14 @@ private fun PublicGalleryApp(
         }
     }
 
+    creationPicker?.let { request ->
+        CreationItemsPicker(
+            type = request.type, candidates = request.media, itemKey = GalleryMedia::id,
+            onCancel = { creationPicker = null },
+            onDone = { chosen -> creativeRequest = CreativeRequest(request.type, chosen); creationPicker = null },
+        ) { item, checked, toggle -> MediaTile(item, checked, { toggle() }, null) }
+        return
+    }
     if (creativeRequest != null) {
         CreativeStudioScreen(creativeRequest!!, onBack = { creativeRequest = null }, onCreated = {
             Toast.makeText(activity, "${creativeRequest!!.type.title} saved", Toast.LENGTH_SHORT).show()
@@ -958,23 +1075,25 @@ private fun PublicGalleryApp(
         if (editor!!.kind == MediaKind.VIDEO) {
             PublicVideoEditor(
                 editor!!,
-                onBack = { if (externalLaunch) activity.finish() else editor = null },
+                onBack = { if (directEditLaunch) activity.finish() else editor = null },
                 onSaved = { editor = null; viewer = null; viewModel.refresh(); if (externalLaunch) activity.finish() },
             )
         } else {
             PublicPhotoEditor(
                 editor!!,
                 editorLaunchMode,
-                onBack = { if (externalLaunch) activity.finish() else editor = null },
+                onBack = { if (directEditLaunch) activity.finish() else editor = null },
                 onSaved = { editor = null; viewer = null; viewModel.refresh(); if (externalLaunch) activity.finish() },
             )
         }
         return
     }
+    val searchState = if (auxiliaryScreen == AuxiliaryScreen.SEARCH) androidx.compose.runtime.saveable.rememberSaveableStateHolder() else null
     if (viewer != null) {
         PublicViewer(
+            library = state.media,
             media = viewer!!,
-            items = viewerItems.ifEmpty { state.media },
+            items = viewerItems.ifEmpty { listOfNotNull(viewer) },
             onBack = {
                 activity.restoreViewerOrientation()
                 if (externalLaunch) activity.finish() else viewer = null
@@ -1015,15 +1134,18 @@ private fun PublicGalleryApp(
         return
     }
     if (settings) {
-        GallerySettings(onBack = { settings = false }, onMessagingChanged = {
+        GallerySettings(onBack = { settings = false }, onReselect = { permissionLauncher.launch(requiredMediaPermissions().filterNot { it == Manifest.permission.POST_NOTIFICATIONS }.toTypedArray()) }, onMessagingChanged = {
             messagingVersion++
             messagingModes = MessagingSource.entries.associateWith(activity::messagingOrganizationMode)
         })
         return
     }
     if (trashOpen) {
+        LaunchedEffect(Unit) { viewModel.refreshTrash() }
         PublicTrashScreen(
             state.trash,
+            loading = state.trashLoading,
+            error = state.trashError,
             onBack = { trashOpen = false },
             onRestore = { activity.restoreMedia(listOf(it.uri)) },
             onDelete = { activity.deletePermanently(listOf(it.uri)) },
@@ -1034,30 +1156,55 @@ private fun PublicGalleryApp(
 
     if (auxiliaryScreen != null) {
         when (auxiliaryScreen!!) {
-            AuxiliaryScreen.SEARCH -> GallerySearchScreen(state.media, onBack = { auxiliaryScreen = null }, onOpen = { viewerItems = state.media; viewer = it })
-            AuxiliaryScreen.VIDEOS -> SamsungCollectionScreen("Videos", state.media.filter { it.kind == MediaKind.VIDEO }, onBack = { auxiliaryScreen = null }, onOpen = { item, list -> viewerItems = list; viewer = item }, onCreate = { type, media -> creativeRequest = CreativeRequest(type, media) })
-            AuxiliaryScreen.RECENT -> SamsungCollectionScreen("Recent", state.media, onBack = { auxiliaryScreen = null }, onOpen = { item, list -> viewerItems = list; viewer = item }, onCreate = { type, media -> creativeRequest = CreativeRequest(type, media) })
-            AuxiliaryScreen.FAVOURITES -> SamsungCollectionScreen("Favourites", state.media.filter { it.isFavourite }, onBack = { auxiliaryScreen = null }, onOpen = { item, list -> viewerItems = list; viewer = item }, onCreate = { type, media -> creativeRequest = CreativeRequest(type, media) })
+            AuxiliaryScreen.SEARCH -> requireNotNull(searchState).SaveableStateProvider("search") {
+                GallerySearchScreen(
+                    if (pickerKind == null) state.media else state.media.filter { it.kind == pickerKind },
+                    state.searchIndexRevision, onBack = { auxiliaryScreen = null },
+                    onOpen = { item, results ->
+                        when {
+                            pickerAllowsMultiple -> { viewModel.toggleSelection(item.id); auxiliaryScreen = null }
+                            mediaPickerLaunch -> activity.finishMediaPick(listOf(item))
+                            else -> { viewerItems = results; viewer = item }
+                        }
+                    },
+                )
+            }
+            AuxiliaryScreen.VIDEOS -> SamsungCollectionScreen(state.media, "Videos", state.media.filter { it.kind == MediaKind.VIDEO }, onBack = { auxiliaryScreen = null }, onOpen = { item, list -> viewerItems = list; viewer = item }, onCreate = ::startCreation)
+            AuxiliaryScreen.RECENT -> SamsungCollectionScreen(state.media, "Recent", state.media, onBack = { auxiliaryScreen = null }, onOpen = { item, list -> viewerItems = list; viewer = item }, onCreate = ::startCreation)
+            AuxiliaryScreen.FAVOURITES -> SamsungCollectionScreen(state.media, "Favourites", state.media.filter { it.isFavourite }, onBack = { auxiliaryScreen = null }, onOpen = { item, list -> viewerItems = list; viewer = item }, onCreate = ::startCreation)
             AuxiliaryScreen.CLEAN_OUT -> CleanOutScreen(
                 state.media,
                 onBack = { auxiliaryScreen = null },
-                onOpen = { viewerItems = state.media; viewer = it },
+                onOpen = { item, scope -> viewerItems = scope; viewer = item },
                 onDelete = { activity.deleteMedia(it.map(GalleryMedia::uri)) },
             )
-            AuxiliaryScreen.LOCATIONS -> LocationsScreen(state.media, onBack = { auxiliaryScreen = null }, onOpen = { viewerItems = state.media; viewer = it })
+            AuxiliaryScreen.LOCATIONS -> GalleryLocationsMapScreen(state.media, onBack = { auxiliaryScreen = null }, onOpen = { item, scope -> viewerItems = scope; viewer = item })
             AuxiliaryScreen.SHARED_ALBUMS -> SharedAlbumsScreen(onBack = { auxiliaryScreen = null })
         }
         return
     }
 
+    val needsAlbumData = tab == PublicTab.ALBUMS || (!mediaPickerLaunch && state.selectedIds.isNotEmpty())
     val messagingCatalogs by produceState<List<MessagingCatalog>>(
         initialValue = emptyList(),
         state.media,
         messagingVersion,
+        messagingModes,
+        needsAlbumData,
     ) {
-        value = withContext(Dispatchers.IO) { MessagingAlbumRepository(activity).load(state.media) }
+        value = if (needsAlbumData && messagingModes.values.any { it == MessagingOrganizationMode.CONVERSATIONS }) {
+            val snapshot = state.media
+            withContext(Dispatchers.IO) {
+                MessagingAlbumRepository(activity).load(snapshot) { source ->
+                    MessagingAlbumRefresh.load(activity, source, snapshot)
+                }
+            }
+        } else emptyList()
     }
     val filtered = remember(state.media, query, albumFilter, virtualAlbumFilter, kindFilter, favouriteOnly, pickerKind) {
+        if (query.isBlank() && albumFilter == null && virtualAlbumFilter == null &&
+            kindFilter == null && pickerKind == null && !favouriteOnly
+        ) return@remember state.media
         state.media.filter { media ->
             (albumFilter == null || media.bucketId in albumFilter.orEmpty()) &&
                 (virtualAlbumFilter == null || media.id in virtualAlbumFilter.orEmpty()) &&
@@ -1068,7 +1215,18 @@ private fun PublicGalleryApp(
         }
     }
     val mergeAlbums = galleryPreferences.getBoolean("merge_albums", true)
-    val albums = remember(state.media, mergeAlbums, albumCoverVersion, messagingCatalogs, messagingModes, smartAlbumVersion) {
+    val smartRules by produceState(emptyList(), smartAlbumVersion, state.searchIndexRevision, needsAlbumData) {
+        value = if (!needsAlbumData) emptyList() else withContext(Dispatchers.IO) {
+            SmartAlbumRepository(activity).load().map { rule ->
+                val indexedMatches = if (rule.indexedText.isBlank()) emptySet() else runCatching {
+                    GallerySearchIndex(activity).use { it.searchPublicIds(rule.indexedText) }
+                }.getOrDefault(emptySet())
+                rule to indexedMatches
+            }
+        }
+    }
+    val albums = remember(state.media, mergeAlbums, albumCoverVersion, messagingCatalogs, messagingModes, smartRules, needsAlbumData) {
+        if (!needsAlbumData) return@remember emptyList()
         val messagingBucketIds = state.media.filter { media ->
             val source = media.messagingSource()
             source != null && messagingModes[source] == MessagingOrganizationMode.CONVERSATIONS
@@ -1089,14 +1247,11 @@ private fun PublicGalleryApp(
         val messagingRoots = messagingCatalogs
             .filter { messagingModes[it.source] == MessagingOrganizationMode.CONVERSATIONS }
             .mapNotNull(MessagingCatalog::rootAlbum)
-        val smart = SmartAlbumRepository(activity).load().mapNotNull { rule ->
-            val indexedMatches = if (rule.indexedText.isBlank()) emptySet() else runCatching {
-                GallerySearchIndex(activity).use { it.searchPublicIds(rule.indexedText) }
-            }.getOrDefault(emptySet())
+        val smart = smartRules.mapNotNull { (rule, indexedMatches) ->
             val members = state.media.filter { SmartAlbumMatcher.matches(it, rule, indexedMatches = indexedMatches) }
             val cover = members.maxByOrNull(GalleryMedia::dateTakenMs) ?: return@mapNotNull null
             GalleryAlbum(
-                bucketId = -4_000_000_000L - rule.id.hashCode().toLong().let { kotlin.math.abs(it) },
+                bucketId = rule.galleryBucketId(),
                 name = rule.name,
                 cover = cover,
                 count = members.size,
@@ -1110,82 +1265,34 @@ private fun PublicGalleryApp(
         (groups + smart + messagingRoots + physical).withNavigationAlbumsFirst()
     }
 
-    LaunchedEffect(state.loading, state.hasAccess, albums, messagingCatalogs, messagingModes) {
-        if (!resumeStateApplied && !state.loading && state.hasAccess && messagingCatalogs.size == MessagingSource.entries.size) {
-            tab = rememberedTab
-            when (galleryPreferences.getString("resume_destination", "tab")) {
-                "all-albums" -> if (tab == PublicTab.ALBUMS) allAlbums = true
-                "physical-album" -> {
-                    val savedBuckets = galleryPreferences.getStringSet("resume_album_bucket_ids", emptySet()).orEmpty()
-                        .mapNotNullTo(LinkedHashSet()) { it.toLongOrNull() }
-                    val album = albums.firstOrNull { it.kind == AlbumKind.PHYSICAL && it.bucketIds == savedBuckets }
-                    if (album != null) {
-                        tab = PublicTab.ALBUMS
-                        albumFilter = album.bucketIds
-                        albumOpenedFromAll = galleryPreferences.getBoolean("resume_album_from_all", false)
-                    }
-                }
-                "virtual-album" -> {
-                    val savedId = galleryPreferences.getLong("resume_virtual_album_id", 0L)
-                    val album = albums.firstOrNull { it.bucketId == savedId && it.mediaIds != null }
-                    if (album != null) {
-                        tab = PublicTab.ALBUMS
-                        virtualAlbumFilter = album.mediaIds
-                        virtualAlbumTitle = album.name
-                        virtualAlbumId = album.bucketId
-                        albumOpenedFromAll = galleryPreferences.getBoolean("resume_album_from_all", false)
-                    }
-                }
-                "messaging-source", "messaging-chat" -> {
-                    val source = MessagingSource.entries.firstOrNull {
-                        it.storageId == galleryPreferences.getString("resume_messaging_source", null)
-                    }
-                    if (source != null && messagingModes[source] == MessagingOrganizationMode.CONVERSATIONS) {
-                        tab = PublicTab.ALBUMS
-                        messagingSourceOpen = source
-                        if (galleryPreferences.getString("resume_destination", "tab") == "messaging-chat") {
-                            val chatId = galleryPreferences.getLong("resume_messaging_chat_id", 0L)
-                            messagingChatOpen = messagingCatalogs.firstOrNull { it.source == source }
-                                ?.albums?.firstOrNull { it.bucketId == chatId }
-                        }
-                    }
-                }
-            }
-            resumeStateApplied = true
+    LaunchedEffect(albums, virtualAlbumId, smartRules) {
+        val id = virtualAlbumId ?: return@LaunchedEffect
+        if (needsAlbumData && smartRules.any { (rule, _) -> rule.galleryBucketId() == id }) {
+            virtualAlbumFilter = albums.firstOrNull { it.kind == AlbumKind.SMART && it.bucketId == id }?.mediaIds.orEmpty()
         }
     }
-    LaunchedEffect(
-        resumeStateApplied,
-        tab,
-        allAlbums,
-        albumFilter,
-        virtualAlbumFilter,
-        virtualAlbumId,
-        albumOpenedFromAll,
-        messagingSourceOpen,
-        messagingChatOpen,
-    ) {
-        if (!resumeStateApplied) return@LaunchedEffect
-        val destination = when {
-            messagingChatOpen != null -> "messaging-chat"
-            messagingSourceOpen != null -> "messaging-source"
-            virtualAlbumFilter != null -> "virtual-album"
-            albumFilter != null -> "physical-album"
-            allAlbums -> "all-albums"
-            else -> "tab"
+
+    LaunchedEffect(tab, externalLaunch, initialCollection) {
+        if (!externalLaunch && initialCollection == null && tab != PublicTab.MENU &&
+            galleryPreferences.getString("resume_public_tab", null) != tab.name
+        ) {
+            galleryPreferences.edit().putString("resume_public_tab", tab.name).apply()
         }
-        galleryPreferences.edit()
-            .putString("resume_public_tab", tab.name)
-            .putString("resume_destination", destination)
-            .putStringSet("resume_album_bucket_ids", albumFilter.orEmpty().mapTo(LinkedHashSet()) { it.toString() })
-            .putLong("resume_virtual_album_id", virtualAlbumId ?: 0L)
-            .putBoolean("resume_album_from_all", albumOpenedFromAll)
-            .putString("resume_messaging_source", messagingSourceOpen?.storageId)
-            .putLong("resume_messaging_chat_id", messagingChatOpen?.bucketId ?: 0L)
-            .apply()
     }
-    val selectedMedia = state.media.filter { it.id in state.selectedIds }
-    val writableAlbums = albums.filter { it.kind == AlbumKind.PHYSICAL }
+    DisposableEffect(activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            // A quick Home-and-return can pause and resume without stopping the activity.
+            if (event == Lifecycle.Event.ON_PAUSE) menuOpen = false
+        }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
+    }
+    val selectedMedia = remember(state.media, state.selectedIds) {
+        if (state.selectedIds.isEmpty()) emptyList() else state.media.filter { it.id in state.selectedIds }
+    }
+    val writableAlbums = remember(state.media, state.selectedIds.isNotEmpty() || selectedAlbumIds.isNotEmpty()) {
+        if (state.selectedIds.isEmpty() && selectedAlbumIds.isEmpty()) emptyList() else MediaStoreRepository(activity).albums(state.media)
+    }
     val allOperationAlbums = albums + messagingCatalogs.flatMap(MessagingCatalog::albums)
     val selectedUris = selectedMedia.map { it.uri }
     val allSelectedFavourite = selectedMedia.isNotEmpty() && selectedMedia.all { it.isFavourite }
@@ -1230,7 +1337,7 @@ private fun PublicGalleryApp(
                         availableAlbums = writableAlbums,
                         onShare = { shareUris(activity, selectedUris, "*/*") },
                         onSecure = { move -> activity.transferMediaToSecure(selectedUris, move) },
-                        onCreate = { type -> creativeRequest = CreativeRequest(type, selectedMedia) },
+                        onCreate = { type -> startCreation(type, selectedMedia, preselected = true) },
                         favouriteLabel = if (allSelectedFavourite) "Unfavourite" else "Favourite",
                         onFavourite = { activity.setFavourite(selectedUris, !allSelectedFavourite) },
                         onEditDateTime = { timestamp -> activity.updateDateTime(selectedUris, timestamp) },
@@ -1309,6 +1416,7 @@ private fun PublicGalleryApp(
                 )
                 shownDestination == "error" -> ErrorState(state.error ?: "Unknown gallery error", viewModel::refresh)
                 shownDestination == "all-albums" -> AllAlbumsScreen(
+                    initiallySearching = searchAllAlbums,
                     albums = albums,
                     selected = selectedAlbumIds,
                     onBack = { if (selectedAlbumIds.isNotEmpty()) selectedAlbumIds = emptySet() else allAlbums = false },
@@ -1335,10 +1443,18 @@ private fun PublicGalleryApp(
                         selectedAlbumIds = emptySet()
                     },
                     onToggleSelection = { id -> if (!mediaPickerLaunch) selectedAlbumIds = GalleryLogic.toggleSelection(selectedAlbumIds, id) },
+                    onAlbumSelectionSet = { if (!mediaPickerLaunch) selectedAlbumIds = it },
                 )
                 shownDestination.startsWith("messaging-chat-") -> {
-                    val chat = messagingChatOpen
-                    val chatItems = chat?.orderedMedia.orEmpty()
+                    val openedChat = messagingChatOpen
+                    val chat = messagingCatalogs.asSequence().flatMap { it.albums.asSequence() }
+                        .firstOrNull { it.bucketId == openedChat?.bucketId } ?: openedChat
+                    val chatItems = remember(chat, query, pickerKind) {
+                        chat?.orderedMedia.orEmpty().filter {
+                            (pickerKind == null || it.kind == pickerKind) &&
+                                (query.isBlank() || it.name.contains(query, true) || it.bucketName.contains(query, true))
+                        }
+                    }
                     MediaGridScreen(
                         title = chat?.name ?: "Conversation",
                         media = chatItems,
@@ -1346,7 +1462,7 @@ private fun PublicGalleryApp(
                         query = query,
                         searchOpen = searchOpen,
                         onBack = { messagingChatOpen = null },
-                        onSearch = { searchOpen = !searchOpen },
+                        onSearch = { searchOpen = !searchOpen; if (!searchOpen) query = "" },
                         onQuery = { query = it },
                         onOpen = ::openItem,
                         onSelect = { id ->
@@ -1356,7 +1472,7 @@ private fun PublicGalleryApp(
                         },
                         onSelectionSet = { ids -> if (pickerAllowsMultiple || !mediaPickerLaunch) viewModel.setSelection(ids) },
                         onRefresh = viewModel::refresh,
-                        onCreate = { type, items -> creativeRequest = CreativeRequest(type, items) },
+                        onCreate = { type, items -> creationPicker = CreativeRequest(type, items) },
                     )
                 }
                 shownDestination.startsWith("messaging-") -> {
@@ -1369,6 +1485,7 @@ private fun PublicGalleryApp(
                         onBack = { if (selectedAlbumIds.isNotEmpty()) selectedAlbumIds = emptySet() else messagingSourceOpen = null },
                         onOpen = { album -> messagingChatOpen = album; selectedAlbumIds = emptySet() },
                         onToggleSelection = { id -> if (!mediaPickerLaunch) selectedAlbumIds = GalleryLogic.toggleSelection(selectedAlbumIds, id) },
+                        onAlbumSelectionSet = { if (!mediaPickerLaunch) selectedAlbumIds = it },
                         onOrganizationModeChanged = { source, mode ->
                             activity.setMessagingOrganizationMode(source, mode)
                             messagingModes = messagingModes + (source to mode)
@@ -1382,6 +1499,9 @@ private fun PublicGalleryApp(
                     )
                 }
                 shownDestination.startsWith("album-") -> MediaGridScreen(
+                    shortcutBuckets = albumFilter,
+                    targetPath = albumFilter?.singleOrNull()?.let { id -> state.media.firstOrNull { it.bucketId == id }?.relativePath }
+                        ?.takeIf { it.substringBefore('/') in setOf("DCIM", "Pictures", "Movies") },
                     title = virtualAlbumTitle ?: albums.firstOrNull { it.bucketIds == albumFilter }?.name ?: "Album",
                     media = filtered,
                     selected = state.selectedIds,
@@ -1395,7 +1515,7 @@ private fun PublicGalleryApp(
                         allAlbums = albumOpenedFromAll
                         albumOpenedFromAll = false
                     },
-                    onSearch = { searchOpen = !searchOpen },
+                    onSearch = { searchOpen = !searchOpen; if (!searchOpen) query = "" },
                     onQuery = { query = it },
                     onOpen = ::openItem,
                     onSelect = { id ->
@@ -1405,11 +1525,12 @@ private fun PublicGalleryApp(
                     },
                     onSelectionSet = { ids -> if (pickerAllowsMultiple || !mediaPickerLaunch) viewModel.setSelection(ids) },
                     onRefresh = viewModel::refresh,
-                    onCreate = { type, albumItems -> creativeRequest = CreativeRequest(type, albumItems) },
+                    onCreate = { type, albumItems -> creationPicker = CreativeRequest(type, albumItems) },
                 )
                 shownDestination == "tab-${PublicTab.PICTURES.name}" -> PicturesScreen(
                     media = filtered,
                     loading = state.loading,
+                    onThumbnailReady = if (externalLaunch) null else activity::reportFirstPicturesThumbnail,
                     selected = state.selectedIds,
                     query = query,
                     searchOpen = searchOpen,
@@ -1424,11 +1545,13 @@ private fun PublicGalleryApp(
                     onSelectionSet = { ids -> if (pickerAllowsMultiple || !mediaPickerLaunch) viewModel.setSelection(ids) },
                     onSelectAll = { if (pickerAllowsMultiple || !mediaPickerLaunch) viewModel.selectAll(filtered) },
                     onDuplicates = { auxiliaryScreen = AuxiliaryScreen.CLEAN_OUT },
-                    onCreate = { type, items -> creativeRequest = CreativeRequest(type, items) },
+                    onCreate = { type, items -> creationPicker = CreativeRequest(type, items) },
                 )
                 shownDestination == "tab-${PublicTab.ALBUMS.name}" -> AlbumsScreen(
                     albums,
-                    onViewAll = { allAlbums = true },
+                    onViewAll = { searchAllAlbums = false; allAlbums = true },
+                    onSearchAlbums = { searchAllAlbums = true; allAlbums = true },
+                    canSelect = !mediaPickerLaunch,
                     onOpen = { album ->
                         when (album.kind) {
                             AlbumKind.WHATSAPP_ROOT -> {
@@ -1460,6 +1583,7 @@ private fun PublicGalleryApp(
                     },
                     selected = selectedAlbumIds,
                     onToggleSelection = { id -> if (!mediaPickerLaunch) selectedAlbumIds = GalleryLogic.toggleSelection(selectedAlbumIds, id) },
+                    onAlbumSelectionSet = { if (!mediaPickerLaunch) selectedAlbumIds = it },
                 )
                 shownDestination == "tab-${PublicTab.STORIES.name}" -> StoriesScreen(state.media) { storyItems = it }
                 else -> PicturesScreen(
@@ -1472,7 +1596,7 @@ private fun PublicGalleryApp(
                     },
                     onSelectionSet = { ids -> if (pickerAllowsMultiple || !mediaPickerLaunch) viewModel.setSelection(ids) },
                     onSelectAll = { if (pickerAllowsMultiple || !mediaPickerLaunch) viewModel.selectAll(filtered) },
-                    onDuplicates = { auxiliaryScreen = AuxiliaryScreen.CLEAN_OUT }, onCreate = { type, items -> creativeRequest = CreativeRequest(type, items) },
+                    onDuplicates = { auxiliaryScreen = AuxiliaryScreen.CLEAN_OUT }, onCreate = { type, items -> creationPicker = CreativeRequest(type, items) },
                 )
             }
             }
@@ -1498,33 +1622,17 @@ private fun requiredMediaPermissions(): Array<String> = when {
         Manifest.permission.READ_MEDIA_IMAGES,
         Manifest.permission.READ_MEDIA_VIDEO,
         Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
-        Manifest.permission.POST_NOTIFICATIONS,
     )
-    Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.POST_NOTIFICATIONS)
+    Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
     else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
 }
 
-@Composable
-private fun rememberPersistedGridState(
-    preferences: android.content.SharedPreferences,
-    key: String,
-): LazyGridState {
-    val state = rememberLazyGridState(
-        initialFirstVisibleItemIndex = preferences.getInt("${key}_index", 0).coerceAtLeast(0),
-        initialFirstVisibleItemScrollOffset = preferences.getInt("${key}_offset", 0).coerceAtLeast(0),
-    )
-    LaunchedEffect(state, key) {
-        snapshotFlow { state.isScrollInProgress }.distinctUntilChanged().collect { scrolling ->
-            if (!scrolling) {
-                preferences.edit()
-                    .putInt("${key}_index", state.firstVisibleItemIndex)
-                    .putInt("${key}_offset", state.firstVisibleItemScrollOffset)
-                    .apply()
-            }
-        }
-    }
-    return state
+private val LocalBrowseGrids = androidx.compose.runtime.staticCompositionLocalOf<MutableMap<String, LazyGridState>> {
+    mutableMapOf()
 }
+
+@Composable
+private fun browseGridState(key: String) = LocalBrowseGrids.current.getOrPut(key) { LazyGridState() }
 
 @Composable
 private fun PermissionGate(loading: Boolean, onGrant: () -> Unit) {
@@ -1580,6 +1688,7 @@ private fun PicturesScreen(
     onSelect: (Long) -> Unit, onSelectionSet: (Set<Long>) -> Unit, onSelectAll: () -> Unit,
     onDuplicates: () -> Unit,
     onCreate: (CreationType, List<GalleryMedia>) -> Unit,
+    onThumbnailReady: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("gallery-settings", 0) }
@@ -1587,18 +1696,27 @@ private fun PicturesScreen(
     var moreMenu by remember { mutableStateOf(false) }
     var createMenu by remember { mutableStateOf(false) }
     var slideshow by remember { mutableStateOf(false) }
+    var selecting by remember { mutableStateOf(false) }
     var sortDialog by remember { mutableStateOf(false) }
     var sort by remember { mutableStateOf(mediaSortFrom(preferences.getString("pictures_sort", null))) }
-    val displayed = remember(media, sort) { media.sortedByPreference(sort) }
+    // The public snapshot is already in the same stable newest-first order. Filtering
+    // preserves it, so the default grid can skip sorting the whole library a second time.
+    val displayed = remember(media, sort) { if (sort == MediaSort.NEWEST) media else media.sortedByPreference(sort) }
+    val cancelSelection = { selecting = false; onSelectionSet(emptySet()) }
+    BackHandler(enabled = selecting, onBack = cancelSelection)
+    if (slideshow && displayed.isNotEmpty()) {
+        StoryViewer(displayed, onBack = { slideshow = false })
+        return
+    }
     Column(Modifier.fillMaxSize()) {
-        if (selected.isNotEmpty()) {
+        if (selected.isNotEmpty() || selecting) {
             CollectionSelectionHeader(
                 items = displayed,
                 selected = selected,
                 keyOf = { it.id },
                 dateOf = { it.dateTakenMs },
                 onSelectionSet = onSelectionSet,
-                onCancel = { onSelectionSet(emptySet()) },
+                onCancel = cancelSelection,
             )
         } else {
             GalleryToolbar(
@@ -1607,7 +1725,7 @@ private fun PicturesScreen(
                     Box {
                         IconButton(onClick = { moreMenu = true }) { Icon(Icons.Outlined.MoreVert, "More options") }
                         DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
-                            DropdownMenuItem(text = { Text("Select") }, onClick = { moreMenu = false; media.firstOrNull()?.let { onSelect(it.id) } })
+                            DropdownMenuItem(text = { Text("Select") }, enabled = displayed.isNotEmpty(), onClick = { moreMenu = false; selecting = true })
                             DropdownMenuItem(text = { Text("Sort: ${sort.label}") }, onClick = { moreMenu = false; sortDialog = true })
                             DropdownMenuItem(text = { Text("Create") }, onClick = { moreMenu = false; createMenu = true })
                             DropdownMenuItem(text = { Text("Start slideshow") }, onClick = { moreMenu = false; slideshow = true })
@@ -1617,7 +1735,7 @@ private fun PicturesScreen(
                 },
             )
         }
-        AnimatedVisibility(searchOpen) {
+        AnimatedVisibility(searchOpen && !selecting && selected.isEmpty()) {
             OutlinedTextField(
                 value = query,
                 onValueChange = onQuery,
@@ -1631,14 +1749,13 @@ private fun PicturesScreen(
         else TimelineGrid(displayed, selected, gridColumns, sort == MediaSort.NEWEST || sort == MediaSort.OLDEST, {
             gridColumns = it
             preferences.edit().putInt("grid_columns", it).apply()
-        }, { item -> onOpen(item, displayed) }, onSelect, onSelectionSet)
+        }, { item -> if (selecting || selected.isNotEmpty()) onSelect(item.id) else onOpen(item, displayed) }, onSelect, onSelectionSet, onThumbnailReady)
     }
     if (createMenu) CreateMediaSheet(onDismiss = { createMenu = false }) { type ->
         createMenu = false
         onCreate(type, displayed)
     }
     if (sortDialog) MediaSortDialog(sort, onSelect = { selectedSort -> sort = selectedSort; preferences.edit().putString("pictures_sort", selectedSort.name).apply(); sortDialog = false }, onDismiss = { sortDialog = false })
-    if (slideshow && displayed.isNotEmpty()) StoryViewer(displayed, onBack = { slideshow = false })
 }
 
 @Composable
@@ -1662,36 +1779,21 @@ private fun TimelineGrid(
     onOpen: (GalleryMedia) -> Unit,
     onSelect: (Long) -> Unit,
     onSelectionSet: (Set<Long>) -> Unit,
+    onThumbnailReady: (() -> Unit)?,
 ) {
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("gallery-settings", 0) }
-    val haptic = LocalHapticFeedback.current
-    val format = remember { SimpleDateFormat("d MMM", Locale.getDefault()) }
-    val grouped = remember(media, groupByDate) {
-        if (groupByDate) media.groupBy { format.format(Date(it.dateTakenMs)) }.map { it.key to it.value }
+    val locale = Locale.getDefault()
+    val zone = ZoneId.systemDefault()
+    val format = remember(locale) { DateTimeFormatter.ofPattern("d MMM", locale) }
+    val grouped = remember(media, groupByDate, zone) {
+        if (groupByDate) groupByCaptureDay(media, zone, GalleryMedia::dateTakenMs).toList()
         else listOf(null to media)
     }
     val orderedIds = remember(media) { media.map { it.id } }
-    val gridState = rememberPersistedGridState(preferences, "pictures_scroll")
-    val scope = rememberCoroutineScope()
-    val latestSelected by rememberUpdatedState(selected)
-    val latestSelectionSet by rememberUpdatedState(onSelectionSet)
-    var dragAnchor by remember { mutableStateOf<Long?>(null) }
-    var dragBase by remember { mutableStateOf<Set<Long>>(emptySet()) }
-    var dragSelect by remember { mutableStateOf(true) }
+    val gridState = browseGridState("pictures_scroll")
     val liveGridColumns = remember { mutableIntStateOf(gridColumns) }
     LaunchedEffect(gridColumns) { liveGridColumns.intValue = gridColumns }
-
-    fun mediaAt(x: Float, y: Float): Long? = gridState.layoutInfo.visibleItemsInfo
-        .lastOrNull { info ->
-            info.key is Long && x >= info.offset.x && x <= info.offset.x + info.size.width &&
-                y >= info.offset.y && y <= info.offset.y + info.size.height
-        }?.key as? Long
-
-    fun updateSlideSelection(current: Long) {
-        val anchor = dragAnchor ?: return
-        latestSelectionSet(GalleryLogic.slideSelection(orderedIds, dragBase, anchor, current, dragSelect))
-    }
 
     LazyVerticalGrid(
         state = gridState,
@@ -1707,43 +1809,25 @@ private fun TimelineGrid(
             maximum = 12,
             gridState = gridState,
             onChanged = onGridColumnsChanged,
-        ).pointerInput(media) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
-                mediaAt(longPress.position.x, longPress.position.y)?.let { id ->
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    dragAnchor = id
-                    dragBase = latestSelected
-                    dragSelect = id !in latestSelected
-                    updateSlideSelection(id)
-                }
-                while (true) {
-                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                    if (!change.pressed) break
-                    change.consume()
-                    val viewportHeight = gridState.layoutInfo.viewportSize.height.toFloat()
-                    when {
-                        change.position.y < 88f -> scope.launch { gridState.scrollBy(-30f) }
-                        change.position.y > viewportHeight - 88f -> scope.launch { gridState.scrollBy(30f) }
-                    }
-                    mediaAt(change.position.x, change.position.y)?.let(::updateSlideSelection)
-                }
-                dragAnchor = null
-            }
-        },
+        ).slideSelectGrid(gridState, orderedIds, selected, onSelectionSet),
     ) {
         grouped.forEach { (date, items) ->
             if (date != null) item(span = { GridItemSpan(maxLineSpan) }, key = "date-$date") {
-                Text(date, style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 2.dp, vertical = 15.dp))
+                Text(format.format(date), style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(horizontal = 2.dp, vertical = 15.dp))
             }
-            items(items, key = { it.id }) { item -> MediaTile(item, item.id in selected, onOpen, onSelect) }
+            items(items, key = { it.id }) { item ->
+                MediaTile(item, item.id in selected, onOpen, onSelect, onThumbnailReady, slideSelection = true)
+            }
         }
     }
 }
 
 @Composable
-private fun MediaTile(item: GalleryMedia, selected: Boolean, onOpen: (GalleryMedia) -> Unit, onSelect: ((Long) -> Unit)?) {
+private fun MediaTile(
+    item: GalleryMedia, selected: Boolean, onOpen: (GalleryMedia) -> Unit, onSelect: ((Long) -> Unit)?,
+    onThumbnailReady: (() -> Unit)? = null,
+    slideSelection: Boolean = false,
+) {
     val context = LocalContext.current
     val thumbnail = remember(item.uri, item.kind) {
         ImageRequest.Builder(context)
@@ -1755,10 +1839,11 @@ private fun MediaTile(item: GalleryMedia, selected: Boolean, onOpen: (GalleryMed
     }
     Box(
         Modifier.aspectRatio(1f).clip(RoundedCornerShape(1.dp)).background(VaultSurface)
-            .then(if (onSelect != null) Modifier.semantics { onLongClick("Select") { onSelect(item.id); true } } else Modifier)
-            .combinedClickable(onClick = { onOpen(item) }, onLongClick = { onSelect?.invoke(item.id) }),
+            .semantics { this.selected = selected }
+            .then(if (onSelect != null) Modifier.semantics { onLongClick(if (selected) "Deselect" else "Select") { onSelect(item.id); true } } else Modifier)
+            .combinedClickable(onClick = { onOpen(item) }, onLongClick = if (slideSelection) null else onSelect?.let { select -> { select(item.id) } }),
     ) {
-        GalleryThumbnail(item, thumbnail)
+        GalleryThumbnail(item, thumbnail, onThumbnailReady)
         if (item.kind == MediaKind.VIDEO) {
             Row(
                 Modifier.align(Alignment.BottomStart).padding(6.dp).clip(RoundedCornerShape(5.dp)).background(Color(0x99000000)).padding(horizontal = 5.dp, vertical = 2.dp),
@@ -1778,23 +1863,36 @@ private fun MediaTile(item: GalleryMedia, selected: Boolean, onOpen: (GalleryMed
 }
 
 @Composable
-private fun GalleryThumbnail(item: GalleryMedia, fallback: ImageRequest) {
+private fun GalleryThumbnail(item: GalleryMedia, fallback: ImageRequest, onReady: (() -> Unit)? = null) {
     val context = LocalContext.current
+    var loading by remember(item.uri, item.dateTakenMs) { mutableStateOf(item.kind == MediaKind.VIDEO && Build.VERSION.SDK_INT >= 29) }
     val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, item.uri, item.dateTakenMs) {
+        value = null
         if (item.kind == MediaKind.VIDEO && Build.VERSION.SDK_INT >= 29) {
             value = withContext(Dispatchers.IO) {
                 runCatching { context.contentResolver.loadThumbnail(item.uri, Size(640, 640), null) }.getOrNull()
             }
+            loading = false
         }
     }
-    if (bitmap != null) Image(bitmap!!.asImageBitmap(), item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-    else AsyncImage(fallback, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+    if (loading) return
+    if (bitmap != null) {
+        if (onReady != null) LaunchedEffect(bitmap) { onReady() }
+        Image(bitmap!!.asImageBitmap(), item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+    } else {
+        AsyncImage(
+            fallback, item.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
+            onSuccess = if (onReady == null) null else ({ onReady() }),
+        )
+    }
 }
 
 @Composable
 private fun AlbumsScreen(
     albums: List<GalleryAlbum>,
     onViewAll: () -> Unit,
+    onSearchAlbums: () -> Unit,
+    canSelect: Boolean,
     onOpen: (GalleryAlbum) -> Unit,
     onSettings: () -> Unit,
     onRefresh: () -> Unit,
@@ -1803,6 +1901,7 @@ private fun AlbumsScreen(
     onEssentialChanged: (Set<Long>) -> Unit,
     selected: Set<Long>,
     onToggleSelection: (Long) -> Unit,
+    onAlbumSelectionSet: (Set<Long>) -> Unit,
 ) {
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("gallery-settings", 0) }
@@ -1834,7 +1933,7 @@ private fun AlbumsScreen(
     val createMediaPicker = androidx.activity.compose.rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(250)) { uris ->
         val albumName = newAlbumName.trim()
         if (uris.isNotEmpty() && albumName.isNotBlank()) scope.launch {
-            val copied = withContext(Dispatchers.IO) { copyUrisToAlbum(context, uris, albumName) }
+            val copied = withContext(Dispatchers.IO) { copyUrisToAlbum(context, uris, sanitizeAlbumName(albumName)) }
             Toast.makeText(context, if (copied == uris.size) "$albumName created with $copied items" else "Copied $copied of ${uris.size} items", Toast.LENGTH_LONG).show()
             newAlbumName = ""
             onRefresh()
@@ -1842,19 +1941,23 @@ private fun AlbumsScreen(
     }
     val essentialAlbums = if (essentialAlbumIds.isEmpty()) visibleAlbums.take(12) else visibleAlbums.filter { it.bucketId in essentialAlbumIds }
     val displayedAlbums = if (showEssential) essentialAlbums else visibleAlbums
+    var selecting by remember(canSelect) { mutableStateOf(false) }
+    BackHandler(selecting && selected.isEmpty()) { selecting = false }
+    LaunchedEffect(selected.isNotEmpty()) { if (selected.isNotEmpty()) selecting = false }
     Column(Modifier.fillMaxSize()) {
-        if (selected.isNotEmpty()) SelectionHeader(selected.size, displayedAlbums.size, {
+        if (selecting || selected.isNotEmpty()) SelectionHeader(selected.size, displayedAlbums.size, {
             if (selected.size == displayedAlbums.size) selected.toList().forEach(onToggleSelection)
             else displayedAlbums.filterNot { it.bucketId in selected }.forEach { onToggleSelection(it.bucketId) }
         }) {
+            selecting = false
             selected.toList().forEach(onToggleSelection)
         } else GalleryToolbar(extra = {
             IconButton(onClick = { create = true }) { Icon(Icons.Outlined.Add, "Create") }
-            IconButton(onClick = onViewAll) { Icon(Icons.Outlined.Search, "Search") }
+            IconButton(onClick = onSearchAlbums) { Icon(Icons.Outlined.Search, "Search") }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "More options") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Select") }, onClick = { menu = false; visibleAlbums.firstOrNull()?.let { onToggleSelection(it.bucketId) } })
+                    if (canSelect) DropdownMenuItem(text = { Text("Select") }, enabled = displayedAlbums.isNotEmpty(), onClick = { menu = false; selecting = true })
                     DropdownMenuItem(text = { Text("Create smart album") }, onClick = { menu = false; createSmart = true })
                     if (smartRules.isNotEmpty()) DropdownMenuItem(text = { Text("Manage smart albums") }, onClick = { menu = false; manageSmart = true })
                     DropdownMenuItem(text = { Text("Sort") }, onClick = { menu = false; sortBeforeDialog = sortMode; chooseSort = true })
@@ -1863,7 +1966,7 @@ private fun AlbumsScreen(
                 }
             }
         })
-        if (showEducation) Card(
+        if (showEducation && !selecting && selected.isEmpty()) Card(
             colors = CardDefaults.cardColors(containerColor = VaultSurface),
             shape = RoundedCornerShape(26.dp),
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -1880,7 +1983,7 @@ private fun AlbumsScreen(
             Text(if (showEssential) "Essential albums" else "All albums", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
             TextButton(onClick = onViewAll) { Text("View all") }
         }
-        AlbumGrid(displayedAlbums, selected, onOpen, onToggleSelection, Modifier.weight(1f), "albums_home_scroll")
+        AlbumGrid(displayedAlbums, selected, onOpen, onToggleSelection, onAlbumSelectionSet, Modifier.weight(1f), "albums_home_scroll", selecting)
     }
     if (create) AlertDialog(
         onDismissRequest = { create = false },
@@ -2065,7 +2168,7 @@ private fun SmartAlbumEditorDialog(
                             indexedText = indexedText.trim(),
                             favouritesOnly = favouritesOnly,
                             withinDays = withinDays.toIntOrNull()?.coerceIn(0, 3_650) ?: 0,
-                            minimumDurationSeconds = minimumDuration.toIntOrNull()?.coerceIn(0, 86_400) ?: 0,
+                            minimumDurationSeconds = if (mediaType == SmartMediaType.PHOTOS) 0 else minimumDuration.toIntOrNull()?.coerceIn(0, 86_400) ?: 0,
                             minimumSizeMb = minimumSize.toIntOrNull()?.coerceIn(0, 100_000) ?: 0,
                         ),
                     )
@@ -2077,13 +2180,17 @@ private fun SmartAlbumEditorDialog(
 
 @Composable
 private fun AllAlbumsScreen(
+    initiallySearching: Boolean,
     albums: List<GalleryAlbum>, selected: Set<Long>, onBack: () -> Unit, onOpen: (GalleryAlbum) -> Unit,
     onToggleSelection: (Long) -> Unit,
+    onAlbumSelectionSet: (Set<Long>) -> Unit,
 ) {
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("gallery-settings", 0) }
-    var searchOpen by remember { mutableStateOf(false) }
+    var searchOpen by remember { mutableStateOf(initiallySearching) }
     var query by remember { mutableStateOf("") }
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    BackHandler(searchOpen && selected.isEmpty()) { query = ""; searchOpen = false }
     var menu by remember { mutableStateOf(false) }
     var sortMode by remember { mutableStateOf(preferences.getString("all_album_sort", "Name (A to Z)").orEmpty()) }
     val filtered = remember(albums, query, sortMode) {
@@ -2103,7 +2210,7 @@ private fun AllAlbumsScreen(
             if (selected.size == filtered.size) selected.toList().forEach(onToggleSelection)
             else filtered.filterNot { it.bucketId in selected }.forEach { onToggleSelection(it.bucketId) }
         }) { selected.toList().forEach(onToggleSelection) }
-        else GalleryToolbar("All albums", onBack, onSearch = { searchOpen = !searchOpen }, extra = {
+        else GalleryToolbar("All albums", onBack, onSearch = { searchOpen = !searchOpen; if (!searchOpen) query = "" }, extra = {
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Album options") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -2117,10 +2224,11 @@ private fun AllAlbumsScreen(
                 }
             }
         })
-        AnimatedVisibility(searchOpen) {
-            OutlinedTextField(query, { query = it }, label = { Text("Search albums") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+        AnimatedVisibility(searchOpen && selected.isEmpty()) {
+            OutlinedTextField(query, { query = it }, label = { Text("Search albums") }, singleLine = true, modifier = Modifier.fillMaxWidth().focusRequester(focus).padding(horizontal = 16.dp, vertical = 8.dp))
+            LaunchedEffect(Unit) { focus.requestFocus() }
         }
-        AlbumGrid(filtered, selected, onOpen, onToggleSelection, Modifier.weight(1f), "albums_all_scroll")
+        AlbumGrid(filtered, selected, onOpen, onToggleSelection, onAlbumSelectionSet, Modifier.weight(1f), "albums_all_scroll")
     }
 }
 
@@ -2132,6 +2240,7 @@ private fun MessagingAlbumsScreen(
     onBack: () -> Unit,
     onOpen: (GalleryAlbum) -> Unit,
     onToggleSelection: (Long) -> Unit,
+    onAlbumSelectionSet: (Set<Long>) -> Unit,
     onOrganizationModeChanged: (MessagingSource, MessagingOrganizationMode) -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -2168,7 +2277,7 @@ private fun MessagingAlbumsScreen(
             )
         } else {
             GalleryToolbar(catalog?.source?.title ?: "Messages", onBack, extra = {
-                IconButton(onClick = { searchOpen = !searchOpen }) { Icon(Icons.Outlined.Search, "Search conversations") }
+                IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) query = "" }) { Icon(Icons.Outlined.Search, "Search conversations") }
                 IconButton(onClick = onSettings) { Icon(Icons.Outlined.Settings, "Messaging album settings") }
                 Box {
                     IconButton(onClick = { menuOpen = true }) { Icon(Icons.Outlined.MoreVert, "WhatsApp album options") }
@@ -2252,6 +2361,7 @@ private fun MessagingAlbumsScreen(
                 selected,
                 onOpen,
                 onToggleSelection,
+                onAlbumSelectionSet,
                 Modifier.weight(1f),
                 "messaging_${catalog.source.storageId}_scroll",
             )
@@ -2265,18 +2375,20 @@ private fun AlbumGrid(
     selected: Set<Long>,
     onOpen: (GalleryAlbum) -> Unit,
     onToggleSelection: (Long) -> Unit,
+    onSelectionSet: (Set<Long>) -> Unit,
     modifier: Modifier = Modifier,
     stateKey: String = "album_grid_scroll",
+    selecting: Boolean = false,
 ) {
     if (albums.isEmpty()) { EmptyGallery(); return }
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val preferences = remember { context.getSharedPreferences("gallery-settings", 0) }
     val columns = remember {
         mutableIntStateOf(if (preferences.getInt("album_grid_columns", 3) == 1) 1 else 3)
     }
-    val gridState = rememberPersistedGridState(preferences, stateKey)
+    val gridState = browseGridState(stateKey)
     val listMode = columns.intValue == 1
+    val orderedIds = remember(albums) { albums.map { it.bucketId } }
     LazyVerticalGrid(
         state = gridState,
         columns = GridCells.Fixed(columns.intValue),
@@ -2285,7 +2397,7 @@ private fun AlbumGrid(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = modifier.fillMaxSize().pinchToResizeGrid(columns, 1, 3, gridState, semanticExtremes = true) {
             preferences.edit().putInt("album_grid_columns", it).apply()
-        },
+        }.slideSelectGrid(gridState, orderedIds, selected, onSelectionSet),
     ) {
         items(albums, key = { it.bucketId }) { album ->
             val coverRequest = remember(album.cover.uri, album.cover.dateTakenMs) {
@@ -2294,9 +2406,12 @@ private fun AlbumGrid(
                     .memoryCacheKey("album-cover-${album.cover.id}-${album.cover.dateTakenMs}")
                     .build()
             }
-            val interaction = Modifier.combinedClickable(
-                onClick = { if (selected.isNotEmpty()) onToggleSelection(album.bucketId) else onOpen(album) },
-                onLongClick = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); onToggleSelection(album.bucketId) },
+            val interaction = Modifier.semantics {
+                this.selected = album.bucketId in selected
+                onLongClick(if (album.bucketId in selected) "Deselect" else "Select") { onToggleSelection(album.bucketId); true }
+            }.combinedClickable(
+                onClick = { if (selecting || selected.isNotEmpty()) onToggleSelection(album.bucketId) else onOpen(album) },
+                onLongClick = null,
             )
             if (listMode) {
                 Row(interaction.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -2349,6 +2464,8 @@ private fun AlbumGrid(
 
 @Composable
 private fun MediaGridScreen(
+    shortcutBuckets: Set<Long>? = null,
+    targetPath: String? = null,
     title: String,
     media: List<GalleryMedia>,
     selected: Set<Long>,
@@ -2372,38 +2489,46 @@ private fun MediaGridScreen(
     var sortDialog by remember { mutableStateOf(false) }
     var createDialog by remember { mutableStateOf(false) }
     val displayed = remember(media, sort) { media.sortedByPreference(sort) }
+    var albumSlideshow by remember(title) { mutableStateOf(false) }
+    var selecting by remember(title) { mutableStateOf(false) }
+    val cancelSelection = { selecting = false; onSelectionSet(emptySet()) }
+    BackHandler(enabled = selecting, onBack = cancelSelection)
+    BackHandler(searchOpen && !selecting && selected.isEmpty()) { onSearch() }
+    if (albumSlideshow && displayed.isNotEmpty()) {
+        StoryViewer(displayed, onBack = { albumSlideshow = false })
+        return
+    }
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(250)) { uris ->
         if (uris.isNotEmpty()) scope.launch {
-            val copied = withContext(Dispatchers.IO) { copyUrisToAlbum(context, uris, title) }
+            val copied = withContext(Dispatchers.IO) { copyUrisToAlbum(context, uris, targetPath ?: return@withContext 0) }
             Toast.makeText(context, "Added $copied of ${uris.size} items", Toast.LENGTH_LONG).show()
             onRefresh()
         }
     }
     Column(Modifier.fillMaxSize()) {
-        if (selected.isNotEmpty()) CollectionSelectionHeader(
+        if (selected.isNotEmpty() || selecting) CollectionSelectionHeader(
             items = displayed,
             selected = selected,
             keyOf = { it.id },
             dateOf = { it.dateTakenMs },
             onSelectionSet = onSelectionSet,
-            onCancel = { onSelectionSet(emptySet()) },
+            onCancel = cancelSelection,
         ) else GalleryToolbar(title, onBack, onSearch, beforeSearch = {
-            IconButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }) { Icon(Icons.Outlined.Add, "Add") }
+            if (targetPath != null) IconButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }) { Icon(Icons.Outlined.Add, "Add to album") }
         }, extra = {
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "More options") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Select") }, onClick = { menu = false; displayed.firstOrNull()?.let { onSelect(it.id) } })
-                    DropdownMenuItem(text = { Text("Select all") }, onClick = { menu = false; onSelectionSet(displayed.mapTo(LinkedHashSet()) { it.id }) })
+                    DropdownMenuItem(text = { Text("Select") }, enabled = displayed.isNotEmpty(), onClick = { menu = false; selecting = true })
                     DropdownMenuItem(text = { Text("Create") }, onClick = { menu = false; createDialog = true })
-                    DropdownMenuItem(text = { Text("Add to Home screen") }, onClick = { menu = false; pinCollectionShortcut(context, title) })
+                    if (!shortcutBuckets.isNullOrEmpty()) DropdownMenuItem(text = { Text("Add to Home screen") }, onClick = { menu = false; pinCollectionShortcut(context, title, shortcutBuckets) })
                     DropdownMenuItem(text = { Text("Sort: ${sort.label}") }, onClick = { menu = false; sortDialog = true })
-                    DropdownMenuItem(text = { Text("Start slideshow") }, onClick = { menu = false; displayed.firstOrNull()?.let { onOpen(it, displayed) } })
+                    DropdownMenuItem(text = { Text("Start slideshow") }, enabled = displayed.isNotEmpty(), onClick = { menu = false; albumSlideshow = true })
                 }
             }
         })
         Text(mediaKindSummary(displayed), color = VaultSecondary, modifier = Modifier.padding(horizontal = 62.dp).padding(top = 0.dp, bottom = 4.dp))
-        AnimatedVisibility(searchOpen) {
+        AnimatedVisibility(searchOpen && !selecting && selected.isEmpty()) {
             OutlinedTextField(
                 value = query,
                 onValueChange = onQuery,
@@ -2415,7 +2540,7 @@ private fun MediaGridScreen(
         if (displayed.isEmpty()) EmptyGallery() else SlideSelectableMediaGrid(
             displayed,
             selected,
-            { onOpen(it, displayed) },
+            { if (selecting || selected.isNotEmpty()) onSelect(it.id) else onOpen(it, displayed) },
             onSelect,
             onSelectionSet,
             stateKey = "media_${title.hashCode()}_scroll",
@@ -2438,28 +2563,10 @@ private fun SlideSelectableMediaGrid(
     stateKey: String = "media_grid_scroll",
 ) {
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
     val preferences = remember { context.getSharedPreferences("gallery-settings", 0) }
     val gridColumns = remember { mutableIntStateOf(preferences.getInt("grid_columns", 4).coerceIn(3, 12)) }
-    val gridState = rememberPersistedGridState(preferences, stateKey)
+    val gridState = browseGridState(stateKey)
     val orderedIds = remember(media) { media.map { it.id } }
-    val scope = rememberCoroutineScope()
-    val latestSelected by rememberUpdatedState(selected)
-    val latestSelectionSet by rememberUpdatedState(onSelectionSet)
-    var dragAnchor by remember { mutableStateOf<Long?>(null) }
-    var dragBase by remember { mutableStateOf<Set<Long>>(emptySet()) }
-    var dragSelect by remember { mutableStateOf(true) }
-
-    fun mediaAt(x: Float, y: Float): Long? = gridState.layoutInfo.visibleItemsInfo
-        .lastOrNull { info ->
-            info.key is Long && x >= info.offset.x && x <= info.offset.x + info.size.width &&
-                y >= info.offset.y && y <= info.offset.y + info.size.height
-        }?.key as? Long
-
-    fun updateSlideSelection(current: Long) {
-        val anchor = dragAnchor ?: return
-        latestSelectionSet(GalleryLogic.slideSelection(orderedIds, dragBase, anchor, current, dragSelect))
-    }
 
     LazyVerticalGrid(
         state = gridState,
@@ -2468,32 +2575,8 @@ private fun SlideSelectableMediaGrid(
         verticalArrangement = Arrangement.spacedBy(1.5.dp),
         modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp).pinchToResizeGrid(gridColumns, 3, 12, gridState) {
             preferences.edit().putInt("grid_columns", it).apply()
-        }.pointerInput(media) {
-            awaitEachGesture {
-                val down = awaitFirstDown(requireUnconsumed = false)
-                val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
-                mediaAt(longPress.position.x, longPress.position.y)?.let { id ->
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    dragAnchor = id
-                    dragBase = latestSelected
-                    dragSelect = id !in latestSelected
-                    updateSlideSelection(id)
-                }
-                while (true) {
-                    val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                    if (!change.pressed) break
-                    change.consume()
-                    val viewportHeight = gridState.layoutInfo.viewportSize.height.toFloat()
-                    when {
-                        change.position.y < 88f -> scope.launch { gridState.scrollBy(-30f) }
-                        change.position.y > viewportHeight - 88f -> scope.launch { gridState.scrollBy(30f) }
-                    }
-                    mediaAt(change.position.x, change.position.y)?.let(::updateSlideSelection)
-                }
-                dragAnchor = null
-            }
-        },
-    ) { items(media, key = { it.id }) { MediaTile(it, it.id in selected, onOpen, onSelect) } }
+        }.slideSelectGrid(gridState, orderedIds, selected, onSelectionSet),
+    ) { items(media, key = { it.id }) { MediaTile(it, it.id in selected, onOpen, onSelect, slideSelection = true) } }
 }
 
 @Composable
@@ -2556,6 +2639,7 @@ private fun StoriesScreen(media: List<GalleryMedia>, onOpen: (List<GalleryMedia>
 
 @Composable
 private fun StoryViewer(items: List<GalleryMedia>, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
     var index by remember(items) { mutableIntStateOf(0) }
     var paused by remember { mutableStateOf(false) }
     LaunchedEffect(index, items, paused) {
@@ -2580,7 +2664,7 @@ private fun StoryViewer(items: List<GalleryMedia>, onBack: () -> Unit) {
 }
 
 @Composable
-private fun SamsungCollectionScreen(title: String, media: List<GalleryMedia>, onBack: () -> Unit, onOpen: (GalleryMedia, List<GalleryMedia>) -> Unit, onCreate: (CreationType, List<GalleryMedia>) -> Unit) {
+private fun SamsungCollectionScreen(library: List<GalleryMedia>, title: String, media: List<GalleryMedia>, onBack: () -> Unit, onOpen: (GalleryMedia, List<GalleryMedia>) -> Unit, onCreate: (CreationType, List<GalleryMedia>, Boolean) -> Unit) {
     val context = LocalContext.current
     val preferences = remember(title) { context.getSharedPreferences("collection-settings", 0) }
     var menu by remember { mutableStateOf(false) }
@@ -2589,13 +2673,20 @@ private fun SamsungCollectionScreen(title: String, media: List<GalleryMedia>, on
     var selected by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var create by remember { mutableStateOf(false) }
     var slideshow by remember { mutableStateOf(false) }
+    var selecting by remember(title) { mutableStateOf(false) }
+    val cancelSelection = { selecting = false; selected = emptySet() }
+    BackHandler(enabled = selecting || selected.isNotEmpty(), onBack = cancelSelection)
     var transferMove by remember { mutableStateOf<Boolean?>(null) }
     val gridColumns = remember(title) { mutableIntStateOf(preferences.getInt("grid_columns_$title", 4).coerceIn(3, 12)) }
     val displayed = remember(media, sort) { media.sortedByPreference(sort) }
     val selectedMedia = remember(displayed, selected) { displayed.filter { it.id in selected } }
-    val destinationAlbums = remember(media) { MediaStoreRepository(context).albums(media, mergeMatchingNames = true) }
+    val destinationAlbums = remember(library, transferMove != null) {
+        if (transferMove == null) emptyList() else MediaStoreRepository(context).albums(library)
+    }
     Column(Modifier.fillMaxSize()) {
-        if (selected.isNotEmpty()) SelectionHeader(selected.size, media.size, { selected = media.mapTo(LinkedHashSet()) { it.id } }, { selected = emptySet() })
+        if (selected.isNotEmpty() || selecting) CollectionSelectionHeader(
+            displayed, selected, GalleryMedia::id, GalleryMedia::dateTakenMs, { selected = it }, cancelSelection,
+        )
         else GalleryToolbar(
             title = title,
             back = onBack,
@@ -2603,7 +2694,7 @@ private fun SamsungCollectionScreen(title: String, media: List<GalleryMedia>, on
                 Box {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "More options") }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("Select") }, onClick = { menu = false; media.firstOrNull()?.let { selected = setOf(it.id) } })
+                        DropdownMenuItem(text = { Text("Select") }, enabled = displayed.isNotEmpty(), onClick = { menu = false; selecting = true })
                         DropdownMenuItem(text = { Text("Sort: ${sort.label}") }, onClick = { menu = false; sortDialog = true })
                         DropdownMenuItem(text = { Text("Create") }, onClick = { menu = false; create = true })
                         DropdownMenuItem(text = { Text("Add to Home screen") }, onClick = { menu = false; pinCollectionShortcut(context, title) })
@@ -2629,7 +2720,7 @@ private fun SamsungCollectionScreen(title: String, media: List<GalleryMedia>, on
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp).pinchToResizeGrid(gridColumns, 3, 12) {
                     preferences.edit().putInt("grid_columns_$title", it).apply()
                 },
-            ) { items(displayed, key = { it.id }) { item -> MediaTile(item, item.id in selected, { if (selected.isNotEmpty()) selected = GalleryLogic.toggleSelection(selected, it.id) else onOpen(it, displayed) }, { selected = GalleryLogic.toggleSelection(selected, it) }) } }
+            ) { items(displayed, key = { it.id }) { item -> MediaTile(item, item.id in selected, { if (selecting || selected.isNotEmpty()) selected = GalleryLogic.toggleSelection(selected, it.id) else onOpen(it, displayed) }, { selected = GalleryLogic.toggleSelection(selected, it) }) } }
             if (selected.isNotEmpty()) Row(Modifier.fillMaxWidth().navigationBarsPadding().height(82.dp), horizontalArrangement = Arrangement.SpaceAround, verticalAlignment = Alignment.CenterVertically) {
                 BottomAction(Icons.Outlined.ContentCopy, "Copy") { transferMove = false }
                 BottomAction(Icons.Outlined.Collections, "Move") { transferMove = true }
@@ -2662,29 +2753,34 @@ private fun SamsungCollectionScreen(title: String, media: List<GalleryMedia>, on
     if (create) CreateMediaSheet(onDismiss = { create = false }) { type ->
         val source = if (selectedMedia.isNotEmpty()) selectedMedia else displayed
         create = false
-        onCreate(type, source)
+        onCreate(type, source, selectedMedia.isNotEmpty())
     }
 }
 
 @Composable
-private fun GallerySearchScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen: (GalleryMedia) -> Unit) {
+private fun GallerySearchScreen(
+    media: List<GalleryMedia>,
+    indexRevision: Int,
+    onBack: () -> Unit,
+    onOpen: (GalleryMedia, List<GalleryMedia>) -> Unit,
+) {
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("gallery-search-settings", 0) }
-    var query by remember { mutableStateOf("") }
+    var query by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
     var sortDialog by remember { mutableStateOf(false) }
     var sort by remember { mutableStateOf(mediaSortFrom(preferences.getString("result_sort", null))) }
     var settingsOpen by remember { mutableStateOf(false) }
     var category by remember { mutableStateOf<Pair<String, List<GalleryMedia>>?>(null) }
-    var mediaTypeFilter by remember { mutableStateOf("All") }
-    var favouriteFilter by remember { mutableStateOf(false) }
-    var recentFilter by remember { mutableStateOf(false) }
-    var largeFilter by remember { mutableStateOf(false) }
-    var longVideoFilter by remember { mutableStateOf(false) }
-    var folderFilter by remember { mutableStateOf<String?>(null) }
+    var mediaTypeFilter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("All") }
+    var favouriteFilter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var recentFilter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var largeFilter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var longVideoFilter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    var folderFilter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     var folderMenu by remember { mutableStateOf(false) }
     val gridColumns = remember { mutableIntStateOf(preferences.getInt("search_grid_columns", 4).coerceIn(3, 12)) }
-    val indexedIds by produceState<Set<Long>>(initialValue = emptySet(), query) {
+    val indexedIds by produceState<Set<Long>>(initialValue = emptySet(), query, indexRevision) {
         value = if (query.isBlank()) emptySet() else withContext(Dispatchers.IO) {
             runCatching { GallerySearchIndex(context).use { it.searchPublicIds(query) } }.getOrDefault(emptySet())
         }
@@ -2695,6 +2791,7 @@ private fun GallerySearchScreen(media: List<GalleryMedia>, onBack: () -> Unit, o
                 matchesGallerySearchFilters(it, mediaTypeFilter, favouriteFilter, recentFilter, largeFilter, longVideoFilter, folderFilter)
         }.sortedByPreference(sort)
     }
+    BackHandler(settingsOpen || category != null) { if (settingsOpen) settingsOpen = false else category = null }
     if (settingsOpen) {
         SearchSettingsScreen(preferences, onBack = { settingsOpen = false })
         return
@@ -2738,11 +2835,12 @@ private fun GallerySearchScreen(media: List<GalleryMedia>, onBack: () -> Unit, o
         }
         if (category != null) {
             val categoryMedia = category!!.second.filter {
-                matchesGallerySearchFilters(it, mediaTypeFilter, favouriteFilter, recentFilter, largeFilter, longVideoFilter, folderFilter)
+                (query.isBlank() || it.name.contains(query, true) || it.bucketName.contains(query, true) || it.id in indexedIds) &&
+                    matchesGallerySearchFilters(it, mediaTypeFilter, favouriteFilter, recentFilter, largeFilter, longVideoFilter, folderFilter)
             }.sortedByPreference(sort)
             if (categoryMedia.isEmpty()) Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text("No matching pictures or videos", color = VaultSecondary) }
             else LazyVerticalGrid(columns = GridCells.Fixed(gridColumns.intValue), modifier = Modifier.weight(1f).padding(horizontal = 8.dp).pinchToResizeGrid(gridColumns, 3, 12) { preferences.edit().putInt("search_grid_columns", it).apply() }, horizontalArrangement = Arrangement.spacedBy(1.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                items(categoryMedia, key = { it.id }) { MediaTile(it, false, onOpen, null) }
+                items(categoryMedia, key = { it.id }) { MediaTile(it, false, { item -> onOpen(item, categoryMedia) }, null) }
             }
         } else if (query.isBlank()) {
             Column(Modifier.weight(1f).verticalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -2764,7 +2862,7 @@ private fun GallerySearchScreen(media: List<GalleryMedia>, onBack: () -> Unit, o
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { Text("No results for “$query”", color = VaultSecondary) }
         } else {
             LazyVerticalGrid(columns = GridCells.Fixed(gridColumns.intValue), modifier = Modifier.weight(1f).padding(horizontal = 8.dp).pinchToResizeGrid(gridColumns, 3, 12) { preferences.edit().putInt("search_grid_columns", it).apply() }) {
-                items(results, key = { it.id }) { MediaTile(it, false, onOpen, null) }
+                items(results, key = { it.id }) { MediaTile(it, false, { item -> onOpen(item, results) }, null) }
             }
         }
         OutlinedTextField(
@@ -2834,7 +2932,7 @@ private fun SearchSettingsScreen(preferences: android.content.SharedPreferences,
 }
 
 @Composable
-private fun CleanOutScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen: (GalleryMedia) -> Unit, onDelete: (List<GalleryMedia>) -> Unit) {
+private fun CleanOutScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen: (GalleryMedia, List<GalleryMedia>) -> Unit, onDelete: (List<GalleryMedia>) -> Unit) {
     val context = LocalContext.current
     val duplicateGroups by produceState<List<ExactDuplicateGroup>?>(initialValue = null, media) {
         value = findExactDuplicateGroups(context, media)
@@ -2851,6 +2949,7 @@ private fun CleanOutScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen
     var selected by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var reviewReason by remember { mutableStateOf<QualityReviewReason?>(null) }
     val visible = reviewReason?.let { qualityReport?.mediaFor(it).orEmpty() } ?: duplicates
+    BackHandler(selected.isNotEmpty()) { selected = emptySet() }
     Column(Modifier.fillMaxSize()) {
         if (selected.isEmpty()) GalleryToolbar("Clean out", onBack) else Row(
             Modifier.fillMaxWidth().statusBarsPadding().height(72.dp).padding(horizontal = 12.dp),
@@ -2865,14 +2964,12 @@ private fun CleanOutScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item {
-                if (reviewReason == null) Button(onClick = { selected = emptySet() }) { Text("Exact duplicates") }
-                else OutlinedButton(onClick = { reviewReason = null; selected = emptySet() }) { Text("Exact duplicates") }
+                FilterChip(reviewReason == null, { reviewReason = null; selected = emptySet() }, label = { Text("Exact duplicates") })
             }
             lazyRowItems(QualityReviewReason.entries) { reason ->
                 val count = qualityReport?.mediaFor(reason)?.size
                 val label = if (count == null) reason.label else "${reason.label} · $count"
-                if (reviewReason == reason) Button(onClick = {}) { Text(label) }
-                else OutlinedButton(onClick = { reviewReason = reason; selected = emptySet() }) { Text(label) }
+                FilterChip(reviewReason == reason, { reviewReason = if (reviewReason == reason) null else reason; selected = emptySet() }, label = { Text(label) })
             }
         }
         val loading = if (reviewReason == null) duplicateGroups == null else qualityReport == null
@@ -2913,7 +3010,7 @@ private fun CleanOutScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen
                     MediaTile(
                         item,
                         item.id in selected,
-                        onOpen = { if (selected.isEmpty()) onOpen(it) else selected = selected.toMutableSet().apply { if (!add(it.id)) remove(it.id) } },
+                        onOpen = { if (selected.isEmpty()) onOpen(it, visible) else selected = selected.toMutableSet().apply { if (!add(it.id)) remove(it.id) } },
                         onSelect = { id -> selected = selected.toMutableSet().apply { if (!add(id)) remove(id) } },
                     )
                     if (reviewReason == null && item.id in recommendedKeeperIds) Text(
@@ -2935,11 +3032,6 @@ private fun CleanOutScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen
 }
 
 @Composable
-private fun LocationsScreen(media: List<GalleryMedia>, onBack: () -> Unit, onOpen: (GalleryMedia) -> Unit) {
-    GalleryLocationsMapScreen(media, onBack, onOpen)
-}
-
-@Composable
 private fun SharedAlbumsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(250)) { uris ->
@@ -2950,8 +3042,8 @@ private fun SharedAlbumsScreen(onBack: () -> Unit) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.padding(38.dp)) {
                 Icon(Icons.Outlined.FolderShared, null, Modifier.size(62.dp), tint = VaultSecondary)
-                Text("Stay connected", style = MaterialTheme.typography.headlineMedium)
-                Text("Create albums everyone can add to. On Pixel, sharing uses Android's system share sheet so you stay in control of the provider and recipients.", color = VaultSecondary, textAlign = TextAlign.Center)
+                Text("Share photos and videos", style = MaterialTheme.typography.headlineMedium)
+                Text("Choose items, then select an app or recipient in Android’s share sheet. This does not create a shared album.", color = VaultSecondary, textAlign = TextAlign.Center)
                 Button(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }) { Text("Choose media to share") }
             }
         }
@@ -3208,7 +3300,7 @@ private fun NavItem(
 ) {
     val color = if (selected) VaultPrimary else VaultSecondary
     Column(
-        Modifier.width(86.dp).clickable(role = Role.Tab, onClick = onClick).padding(vertical = 8.dp),
+        Modifier.width(86.dp).semantics { this.selected = selected }.clickable(role = Role.Tab, onClick = onClick).padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp),
     ) {
@@ -3367,10 +3459,11 @@ internal fun PublicAlbumDestinationPicker(
     var createDialog by remember { mutableStateOf(false) }
     var newAlbumName by remember { mutableStateOf("") }
     var pendingMerge by remember { mutableStateOf<String?>(null) }
-    val destinations = remember(albums, query, move, sourceAlbumNames, sourceKind) {
-        albums.distinctBy { it.name.lowercase(Locale.ROOT) }
-            .filter { query.isBlank() || it.name.contains(query, ignoreCase = true) }
-            .filterNot { shouldExcludeTransferDestination(it.name, sourceAlbumNames, move, sourceKind) }
+    val destinations = remember(albums, query, move, sourceAlbumNames, sourceKind, allowOriginalFolders) {
+        albums.filter { it.cover.relativePath.substringBefore('/') in setOf("Pictures", "DCIM", "Movies") }
+            .distinctBy { it.cover.relativePath }
+            .filter { query.isBlank() || it.cover.relativePath.contains(query, ignoreCase = true) }
+            .filterNot { !allowOriginalFolders && shouldExcludeTransferDestination(it.name, sourceAlbumNames, move, sourceKind) }
             .sortedBy { it.name.lowercase(Locale.ROOT) }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = VaultRaised, shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)) {
@@ -3433,7 +3526,7 @@ internal fun PublicAlbumDestinationPicker(
                 }
                 items(destinations, key = { "destination-${it.bucketId}" }) { album ->
                     Column(Modifier.fillMaxWidth().clickable {
-                        if (sourceKind == TransferSourceKind.ALBUMS) pendingMerge = album.name else onSelect(album.name)
+                        if (sourceKind == TransferSourceKind.ALBUMS) pendingMerge = album.cover.relativePath else onSelect(album.cover.relativePath)
                     }) {
                         if (sourceKind == TransferSourceKind.ALBUMS) {
                             Box(
@@ -3454,7 +3547,7 @@ internal fun PublicAlbumDestinationPicker(
                             )
                         }
                         Text(album.name, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 7.dp))
-                        Text(if (sourceKind == TransferSourceKind.ALBUMS) "Destination folder" else "${album.count} item${if (album.count == 1) "" else "s"}", color = VaultSecondary, style = MaterialTheme.typography.bodySmall)
+                        Text(album.cover.relativePath.trimEnd('/'), color = VaultSecondary, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -3513,7 +3606,7 @@ private fun BottomAction(icon: androidx.compose.ui.graphics.vector.ImageVector, 
 }
 
 @Composable
-private fun GallerySettings(onBack: () -> Unit, onMessagingChanged: () -> Unit) {
+private fun GallerySettings(onBack: () -> Unit, onReselect: () -> Unit, onMessagingChanged: () -> Unit) {
     val context = LocalContext.current
     val preferences = remember { context.getSharedPreferences("gallery-settings", 0) }
     var fullScreen by remember { mutableStateOf(preferences.getBoolean("full_screen_scroll", false)) }
@@ -3538,6 +3631,7 @@ private fun GallerySettings(onBack: () -> Unit, onMessagingChanged: () -> Unit) 
     }
     val messagingRepository = remember { MessagingAlbumRepository(context) }
     val messagingStatus = remember { context.getSharedPreferences("messaging-index-status", 0) }
+    BackHandler(diagnosticsOpen || transferHistoryOpen) { if (diagnosticsOpen) diagnosticsOpen = false else transferHistoryOpen = false }
     if (diagnosticsOpen) {
         DeviceDiagnosticsScreen(onBack = { diagnosticsOpen = false })
         return
@@ -3651,7 +3745,12 @@ private fun GallerySettings(onBack: () -> Unit, onMessagingChanged: () -> Unit) 
                 }
                 SettingsHeader("Privacy")
                 SettingsGroup {
-                    SettingLink("Privacy Policy") { dialog = "Vault Gallery processes media locally and does not upload it by default. Secure Gallery exports plaintext only after your explicit action." }
+                    SettingLink("Privacy Policy") { dialog = "Media is processed on your device. Loading maps requests tiles from OpenFreeMap and can reveal the area viewed. Secure Gallery exports plaintext only after your explicit action." }
+                    if (Build.VERSION.SDK_INT >= 34 &&
+                        context.checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
+                        (context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) != android.content.pm.PackageManager.PERMISSION_GRANTED ||
+                            context.checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    ) SettingLink("Choose accessible photos and videos") { onReselect() }
                     SettingLink("Permissions") {
                         context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
                     }
@@ -3721,7 +3820,7 @@ private fun GallerySettings(onBack: () -> Unit, onMessagingChanged: () -> Unit) 
                             if (messagingModes[source] == mode) Icon(Icons.Outlined.Check, "Selected", tint = VaultBlue)
                         }
                     }
-                    Text("Vault Gallery decrypts the latest local Crypt15 backup on this phone, creates a private conversation index, and immediately deletes the temporary database. Original media is never moved.")
+                    Text("Vault Gallery uses the available conversation index to group media. Original media is never moved.")
                     OutlinedTextField(
                         value = keyText,
                         onValueChange = { keyText = it.filterNot(Char::isWhitespace).take(64) },
@@ -3778,7 +3877,7 @@ private fun MessagingSetupRow(
         "Using original WhatsApp media folders"
     } else when (status) {
         "running" -> "Indexing in the background…"
-        "ready" -> "Ready — refresh whenever WhatsApp creates a newer backup"
+        "ready" -> "Ready — albums refresh from the available chat index"
         "error" -> error ?: "Indexing failed"
         else -> if (indexed) "Conversation albums are ready" else "Not set up"
     }
@@ -3804,35 +3903,21 @@ private fun SettingsGroup(content: @Composable () -> Unit) {
 
 @Composable
 private fun SettingSwitch(title: String, checked: Boolean, onChecked: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().height(68.dp).padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChecked).heightIn(min = 68.dp).padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-        Switch(
-            checked = checked,
-            onCheckedChange = onChecked,
-            modifier = Modifier.semantics {
-                contentDescription = title
-                stateDescription = if (checked) "On" else "Off"
-            },
-        )
+        Switch(checked = checked, onCheckedChange = null)
     }
     HorizontalDivider(color = Color(0xFF38383D), modifier = Modifier.padding(horizontal = 18.dp))
 }
 
 @Composable
 private fun SettingSwitch(title: String, description: String, checked: Boolean, onChecked: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChecked).padding(horizontal = 18.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(description, color = VaultSecondary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = onChecked,
-            modifier = Modifier.semantics {
-                contentDescription = title
-                stateDescription = if (checked) "On" else "Off"
-            },
-        )
+        Switch(checked = checked, onCheckedChange = null)
     }
     HorizontalDivider(color = Color(0xFF38383D), modifier = Modifier.padding(horizontal = 18.dp))
 }
@@ -3847,6 +3932,7 @@ private fun SettingLink(title: String, onClick: () -> Unit) {
 
 @Composable
 private fun PublicViewer(
+    library: List<GalleryMedia>,
     media: GalleryMedia,
     items: List<GalleryMedia>,
     onBack: () -> Unit,
@@ -3868,7 +3954,9 @@ private fun PublicViewer(
     var moreMenu by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf(false) }
     var transferMove by remember { mutableStateOf<Boolean?>(null) }
-    val destinationAlbums = remember(items) { MediaStoreRepository(context).albums(items, mergeMatchingNames = true) }
+    val destinationAlbums = remember(library, transferMove != null) {
+        if (transferMove == null) emptyList() else MediaStoreRepository(context).albums(library)
+    }
     var dragY by remember(media.id) { mutableFloatStateOf(0f) }
     var infoGestureEnabled by remember(media.id) { mutableStateOf(true) }
     var viewerHeight by remember { mutableFloatStateOf(1f) }
@@ -4352,26 +4440,26 @@ private fun MediaDetailsSheet(media: GalleryMedia, onDismiss: () -> Unit, onEdit
 @Composable
 private fun PublicPhotoEditor(media: GalleryMedia, launchMode: EditorLaunchMode, onBack: () -> Unit, onSaved: () -> Unit) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var loadFailed by remember(media.uri) { mutableStateOf(false) }
     val bitmap by produceState<android.graphics.Bitmap?>(initialValue = null, media.uri) {
         value = withContext(Dispatchers.IO) { decodeBitmapForEditing(context, media.uri) }
+        loadFailed = value == null
+    }
+    if (loadFailed) {
+        PhotoEditorLoadError(onBack)
+        return
     }
     Box(Modifier.fillMaxSize()) {
-        PhotoEditorScreen(media.name, bitmap, saving, onBack, launchMode, media.uri.toString()) { edited, mode, exportOptions ->
+        PhotoEditorScreen(media.name, bitmap, saving, onBack, launchMode, media.uri.toString()) { edited, exportOptions ->
             saving = true
-            val safeMode = if (mode == EditorSaveMode.REPLACE && !canSafelyOverwritePhoto(media.mimeType)) EditorSaveMode.COPY else mode
-            (context as? MainGalleryActivity)?.saveEditedPhoto(media, edited, safeMode, exportOptions) { saved ->
+            (context as MainGalleryActivity).saveEditedPhoto(media, edited, exportOptions) { saved ->
                 saving = false
                 saved.onSuccess {
                     Toast.makeText(
                         context,
-                        when {
-                            mode == EditorSaveMode.REPLACE && safeMode == EditorSaveMode.COPY -> "${media.mimeType.substringAfter('/').uppercase()} cannot be overwritten safely. An edited JPEG copy was saved in ${media.bucketName}."
-                            safeMode == EditorSaveMode.REPLACE -> "Photo saved"
-                            else -> "Edited copy saved in ${media.bucketName}"
-                        },
+                        "Edited copy saved. Original unchanged.",
                         Toast.LENGTH_SHORT,
                     ).show()
                     onSaved()
@@ -4386,16 +4474,28 @@ private fun PublicPhotoEditor(media: GalleryMedia, launchMode: EditorLaunchMode,
 }
 
 @Composable
+internal fun PhotoEditorLoadError(onBack: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onBack,
+        title = { Text("Couldn't open photo") },
+        text = { Text("The photo may be unavailable, damaged, or in a format this device can't edit.") },
+        confirmButton = { TextButton(onClick = onBack) { Text("Back") } },
+    )
+}
+
+@Composable
 private fun PublicVideoEditor(media: GalleryMedia, onBack: () -> Unit, onSaved: () -> Unit) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    VideoEditorScreen(media.name, media.uri, media.durationMs, onBack = onBack, projectSource = media.uri.toString()) { output, result, mode ->
-        (context as? MainGalleryActivity)?.saveEditedVideo(media, output, mode) { saved ->
+    VideoEditorScreen(media.name, media.uri, media.durationMs, onBack = onBack, projectSource = media.uri.toString(), saving = saving) { output, _ ->
+        saving = true
+        (context as MainGalleryActivity).saveEditedVideo(media, output) { saved ->
+            saving = false
             saved.onSuccess {
                 Toast.makeText(
                     context,
-                    if (mode == VideoEditorSaveMode.REPLACE) "Video saved" else "Edited ${result.width}×${result.height} copy saved in ${media.bucketName}",
+                    "Edited copy saved. Original unchanged.",
                     Toast.LENGTH_LONG,
                 ).show()
                 onSaved()
@@ -4408,6 +4508,8 @@ private fun PublicVideoEditor(media: GalleryMedia, onBack: () -> Unit, onSaved: 
 @Composable
 private fun PublicTrashScreen(
     media: List<GalleryMedia>,
+    loading: Boolean,
+    error: String?,
     onBack: () -> Unit,
     onRestore: (GalleryMedia) -> Unit,
     onDelete: (GalleryMedia) -> Unit,
@@ -4420,11 +4522,14 @@ private fun PublicTrashScreen(
         GalleryToolbar(
             title = "Recycle bin",
             back = onBack,
-            extra = { if (media.isNotEmpty()) TextButton(onClick = { emptyPrompt = true }) { Text("Empty") } },
+            extra = { if (!loading && error == null && media.isNotEmpty()) TextButton(onClick = { emptyPrompt = true }) { Text("Empty") } },
         )
         Text("Items remain here according to Android's system recycle-bin policy.", color = VaultSecondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-        if (media.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("Recycle bin is empty", color = VaultSecondary) }
+        if (loading || error != null || media.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                if (loading) CircularProgressIndicator()
+                else Text(error ?: "Recycle bin is empty", color = VaultSecondary)
+            }
         } else {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(columns.intValue),
@@ -4686,7 +4791,6 @@ private fun copyUrisToTree(context: android.content.Context, uris: List<Uri>, tr
 }
 
 private fun copyUrisToAlbum(context: android.content.Context, uris: List<Uri>, albumName: String): Int {
-    val safeAlbum = albumName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "New album" }
     var copied = 0
     uris.forEachIndexed { index, source ->
         runCatching {
@@ -4700,48 +4804,19 @@ private fun copyUrisToAlbum(context: android.content.Context, uris: List<Uri>, a
             val values = android.content.ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$safeAlbum")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, destinationPath(albumName))
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val destination = resolver.insert(collection, values) ?: error("Could not create destination")
             try {
                 resolver.openInputStream(source).use { input ->
                     requireNotNull(input)
-                    resolver.openOutputStream(destination, "w").use { output -> requireNotNull(output); input.copyTo(output) }
+                    resolver.openOutputStream(destination, "w").use { output -> requireNotNull(output); check(input.copyTo(output) > 0L) }
                 }
-                resolver.update(destination, android.content.ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                check(resolver.update(destination, android.content.ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1)
             } catch (error: Throwable) {
                 resolver.delete(destination, null, null)
                 throw error
-            }
-        }.onSuccess { copied++ }
-    }
-    return copied
-}
-
-private fun copyMediaToNamedAlbum(context: android.content.Context, media: List<GalleryMedia>, albumName: String): Int {
-    val safeAlbum = albumName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "New album" }
-    var copied = 0
-    media.forEach { item ->
-        runCatching {
-            val resolver = context.contentResolver
-            val collection = if (item.kind == MediaKind.VIDEO) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            val values = android.content.ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, item.name)
-                put(MediaStore.MediaColumns.MIME_TYPE, item.mimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$safeAlbum")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-                put(MediaStore.Images.ImageColumns.DATE_TAKEN, item.dateTakenMs)
-            }
-            val destination = resolver.insert(collection, values) ?: error("Could not create destination")
-            try {
-                resolver.openInputStream(item.uri).use { input ->
-                    requireNotNull(input)
-                    resolver.openOutputStream(destination, "w").use { output -> requireNotNull(output); input.copyTo(output) }
-                }
-                resolver.update(destination, android.content.ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
-            } catch (error: Throwable) {
-                resolver.delete(destination, null, null); throw error
             }
         }.onSuccess { copied++ }
     }
@@ -4913,7 +4988,10 @@ internal fun saveEditedBitmap(context: android.content.Context, bitmap: android.
             } ?: error("Could not write edited image")
         }
         if (exportOptions?.stripMetadata != true) copyImageMetadata(context, source.uri, uri, source.dateTakenMs)
-        resolver.update(uri, android.content.ContentValues().apply {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
+        check(bounds.outWidth == bitmap.width && bounds.outHeight == bitmap.height) { "Could not verify the edited image" }
+        check(resolver.update(uri, android.content.ContentValues().apply {
             put(MediaStore.MediaColumns.IS_PENDING, 0)
             if (exportOptions?.stripMetadata != true) {
                 put(MediaStore.Images.ImageColumns.DATE_TAKEN, source.dateTakenMs)
@@ -4921,7 +4999,7 @@ internal fun saveEditedBitmap(context: android.content.Context, bitmap: android.
             }
             put(MediaStore.MediaColumns.WIDTH, bitmap.width)
             put(MediaStore.MediaColumns.HEIGHT, bitmap.height)
-        }, null, null)
+        }, null, null) == 1) { "Could not publish the edited image" }
         return uri
     } catch (error: Throwable) {
         resolver.delete(uri, null, null)
@@ -4929,9 +5007,6 @@ internal fun saveEditedBitmap(context: android.content.Context, bitmap: android.
     }
 }
 
-internal fun canSafelyOverwritePhoto(mimeType: String): Boolean = mimeType.lowercase() in setOf(
-    "image/jpeg", "image/jpg", "image/png", "image/webp",
-)
 
 /** Keep capture metadata on edited copies while normalising orientation because ImageDecoder has
  * already applied it to the pixels. Dimensions and compression-specific fields are intentionally
@@ -5002,32 +5077,6 @@ private fun copyImageMetadata(context: android.content.Context, source: Uri, des
     writeImageMetadata(context, destination, readImageMetadata(context, source, fallbackDateMs))
 }
 
-private fun overwriteEditedBitmap(context: android.content.Context, bitmap: android.graphics.Bitmap, source: GalleryMedia): Uri {
-    val metadata = readImageMetadata(context, source.uri)
-    val format = when {
-        source.mimeType.equals("image/png", true) -> android.graphics.Bitmap.CompressFormat.PNG
-        Build.VERSION.SDK_INT >= 30 && source.mimeType.equals("image/webp", true) -> android.graphics.Bitmap.CompressFormat.WEBP_LOSSLESS
-        else -> android.graphics.Bitmap.CompressFormat.JPEG
-    }
-    context.contentResolver.openOutputStream(source.uri, "w")?.use { stream ->
-        check(bitmap.compress(format, if (format == android.graphics.Bitmap.CompressFormat.JPEG) 97 else 100, stream)) {
-            "Could not encode edited photo"
-        }
-    } ?: error("Could not open the original photo for writing")
-    writeImageMetadata(context, source.uri, metadata)
-    context.contentResolver.update(
-        source.uri,
-        android.content.ContentValues().apply {
-            put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
-            put(MediaStore.MediaColumns.WIDTH, bitmap.width)
-            put(MediaStore.MediaColumns.HEIGHT, bitmap.height)
-        },
-        null,
-        null,
-    )
-    return source.uri
-}
-
 private fun launchFirstInEditor(context: android.content.Context, media: List<GalleryMedia>) {
     val item = media.firstOrNull() ?: return
     runCatching {
@@ -5047,17 +5096,20 @@ private fun openCreativeChooser(context: android.content.Context, media: List<Ga
         .onFailure { Toast.makeText(context, "No compatible creator is installed", Toast.LENGTH_SHORT).show() }
 }
 
-private fun pinCollectionShortcut(context: android.content.Context, title: String) {
+private fun pinCollectionShortcut(context: android.content.Context, title: String, buckets: Set<Long>? = null) {
     val manager = context.getSystemService(android.content.pm.ShortcutManager::class.java)
     if (manager?.isRequestPinShortcutSupported != true) {
         Toast.makeText(context, "Your launcher does not support pinned shortcuts", Toast.LENGTH_SHORT).show()
         return
     }
-    val shortcut = android.content.pm.ShortcutInfo.Builder(context, "collection-${title.lowercase().replace(' ', '-')}")
+    val id = if (buckets == null) "collection-${title.lowercase().replace(' ', '-')}" else "album-${buckets.sorted().hashCode()}"
+    val shortcut = android.content.pm.ShortcutInfo.Builder(context, id)
         .setShortLabel(title)
         .setLongLabel("Open $title in Gallery")
         .setIcon(android.graphics.drawable.Icon.createWithResource(context, com.danyal.vaultgallery.R.drawable.ic_gallery))
-        .setIntent(Intent(context, MainGalleryActivity::class.java).setAction(Intent.ACTION_VIEW).putExtra("collection", title))
+        .setIntent(Intent(context, MainGalleryActivity::class.java).setAction(Intent.ACTION_VIEW).putExtra("collection", title).apply {
+            if (buckets != null) putExtra("album_buckets", buckets.toLongArray())
+        })
         .build()
     manager.requestPinShortcut(shortcut, null)
 }

@@ -13,6 +13,7 @@ class VaultGalleryApplication : Application(), SingletonImageLoader.Factory {
     override fun onCreate() {
         super.onCreate()
         org.maplibre.android.MapLibre.getInstance(this)
+        MessagingAlbumRefresh.schedule(this)
     }
 
     override fun newImageLoader(context: Context): ImageLoader = ImageLoader.Builder(context)

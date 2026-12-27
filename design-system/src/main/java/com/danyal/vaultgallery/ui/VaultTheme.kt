@@ -60,7 +60,7 @@ val LocalVaultMotion = staticCompositionLocalOf { VaultMotionTokens(reduced = fa
 
 private val Colors = darkColorScheme(
     primary = VaultBlue,
-    onPrimary = Color.White,
+    onPrimary = Color.Black,
     secondary = VaultSecure,
     background = VaultBackground,
     onBackground = VaultPrimary,

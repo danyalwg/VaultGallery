@@ -67,7 +67,7 @@ internal object SmartAlbumMatcher {
             val earliest = nowMs - rule.withinDays.toLong() * 24L * 60L * 60L * 1_000L
             if (media.dateTakenMs < earliest) return false
         }
-        if (rule.minimumDurationSeconds > 0 && media.durationMs < rule.minimumDurationSeconds * 1_000L) return false
+        if (rule.mediaType != SmartMediaType.PHOTOS && rule.minimumDurationSeconds > 0 && media.durationMs < rule.minimumDurationSeconds * 1_000L) return false
         if (rule.minimumSizeMb > 0 && media.sizeBytes < rule.minimumSizeMb * 1_048_576L) return false
         return true
     }

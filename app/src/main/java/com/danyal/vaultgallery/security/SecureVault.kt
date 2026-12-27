@@ -23,6 +23,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DataSourceInputStream
 import com.danyal.vaultgallery.imageDecodeSafetyIssue
+import com.danyal.vaultgallery.editedMediaDigest
 import com.lambdapioneer.argon2kt.Argon2Kt
 import com.lambdapioneer.argon2kt.Argon2Mode
 import com.google.crypto.tink.BinaryKeysetReader
@@ -60,12 +61,17 @@ import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import net.zetetic.database.sqlcipher.SQLiteNotADatabaseException
+
+internal class IncorrectVaultCredential : SecurityException("Incorrect PIN or passphrase")
+private class VaultSnapshotUnavailable(cause: Exception) : IOException("The vault catalog snapshot could not be verified", cause)
 
 enum class SecureStoragePolicy { ENCRYPTED, LOCKED_ONLY }
 
@@ -125,7 +131,7 @@ internal fun isAbandonedSecureTemp(lastModifiedMs: Long, nowMs: Long): Boolean =
 
 class SecureVault(
     private val context: Context,
-    rootOverride: File? = null,
+    rootOverride: File? = if (isIsolatedQa(context)) File(context.filesDir, "qa-vault") else null,
     authenticationPreferencesName: String = "secure-vault-auth",
 ) {
     private val prefs = context.getSharedPreferences(authenticationPreferencesName, Context.MODE_PRIVATE)
@@ -158,10 +164,18 @@ class SecureVault(
     private val indexFile = File(root, "index.vgi")
     private val portableAuthFile = File(root, "vault-auth.vga")
     private val random = SecureRandom()
-    private val alias = "${context.packageName}.vault-device-wrap-v1"
-    private val legacyBiometricAlias = "${context.packageName}.vault-biometric-wrap-v1"
-    private val biometricAlias = "${context.packageName}.vault-biometric-wrap-v2"
-    private val metadataLock = Any()
+    // Keep the existing production aliases. Every isolated vault must have its own aliases as
+    // well as its own database and preferences; resetting one must never unlink another's keys.
+    private val keyNamespace = if (rootOverride == null && authenticationPreferencesName == "secure-vault-auth") {
+        context.packageName
+    } else {
+        "${context.packageName}.${metadataDatabaseName.removeSuffix(".db")}"
+    }
+    private val alias = "$keyNamespace.vault-device-wrap-v1"
+    private val legacyBiometricAlias = "$keyNamespace.vault-biometric-wrap-v1"
+    private val biometricAlias = "$keyNamespace.vault-biometric-wrap-v2"
+    // The UI and transfer worker can use different SecureVault instances for the same catalog.
+    private val metadataLock = catalogLocks.getOrPut("${context.packageName}:$metadataDatabaseName") { Any() }
     @Volatile private var metadataDb: SecureMetadataDatabase? = null
     @Volatile private var metadataPassphrase: ByteArray? = null
 
@@ -176,9 +190,22 @@ class SecureVault(
     fun isConfigured(): Boolean =
         (prefs.contains("salt") && prefs.contains("wrapped_master")) || portableAuthFile.isFile
 
+    internal fun hasExistingVaultFiles(): Boolean =
+        indexFile.exists() || hasStoredMedia()
+
+    private fun hasStoredMedia(): Boolean {
+        fun containsPayload(directory: File, suffix: String): Boolean {
+            if (!directory.exists()) return false
+            val entries = directory.list() ?: throw IOException("Could not read Secure Gallery storage")
+            return entries.any { it.endsWith(suffix) }
+        }
+        return containsPayload(mediaRoot, ".vg") || containsPayload(lockedRoot, ".media")
+    }
+
     fun setup(secret: CharArray): ByteArray {
         require(secret.size == 4 && secret.all(Char::isDigit)) { "Use exactly four digits" }
         check(!isConfigured()) { "Secure Gallery is already configured" }
+        check(!hasExistingVaultFiles()) { "Existing vault files require recovery before setup" }
         val salt = randomBytes(16)
         val master = randomBytes(32)
         val pinKey = derive(secret, salt)
@@ -197,28 +224,102 @@ class SecureVault(
     }
 
     fun unlock(secret: CharArray): ByteArray {
-        val master = if (prefs.contains("salt") && prefs.contains("wrapped_master")) {
-            val salt = unb64(prefs.getString("salt", null) ?: throw SecurityException("Vault is not configured"))
-            val wrapped = unb64(prefs.getString("wrapped_master", null) ?: throw SecurityException("Vault is not configured"))
-            val pinEnvelope = open(deviceKey(), wrapped, DEVICE_AAD)
+        if (prefs.getBoolean(PREFER_PORTABLE_RECOVERY_PIN, false)) {
+            return finishPinUnlock(secret, unlockPortable(secret), fromPortable = true, allowLockedRebuild = false)
+        }
+        val localSalt = prefs.getString("salt", null)
+        val wrappedMaster = prefs.getString("wrapped_master", null)
+        val pinEnvelope = if (localSalt != null && wrappedMaster != null) {
+            runCatching {
+                val key = existingDeviceKey() ?: throw SecurityException("Device wrapping key is unavailable")
+                val wrapped = unb64(wrappedMaster)
+                try { open(key, wrapped, DEVICE_AAD) } finally { wrapped.fill(0) }
+            }.getOrNull()
+        } else null
+        val master = if (pinEnvelope != null) {
+            val salt = unb64(checkNotNull(localSalt))
             val pinKey = derive(secret, salt)
             try {
                 open(SecretKeySpec(pinKey, "AES"), pinEnvelope, AUTH_AAD)
-            } catch (_: Exception) {
-                throw SecurityException("Incorrect PIN or passphrase")
+            } catch (_: AEADBadTagException) {
+                throw IncorrectVaultCredential()
             } finally {
                 pinKey.fill(0)
                 pinEnvelope.fill(0)
+                salt.fill(0)
             }
         } else {
+            if (!portableAuthFile.isFile && wrappedMaster != null) {
+                throw IOException("The device key and portable vault recovery header are unavailable")
+            }
             unlockPortable(secret)
         }
-        // A successful PIN unlock is the point at which the app can safely create both an
-        // uninstall-resistant recovery header and a current encrypted metadata snapshot. Neither
-        // contains plaintext media. This is what makes a future reinstall recoverable.
-        writePortableAuth(secret, null, master)
-        snapshotPortableIndex(master)
-        return master
+        val fromPortable = pinEnvelope == null
+        // Prefer metadata recovered with either authenticated credential envelope before
+        // resorting to a catalog of only the files that are presently stored unencrypted.
+        return try {
+            finishPinUnlock(secret, master.copyOf(), fromPortable, allowLockedRebuild = false)
+        } catch (error: VaultSnapshotUnavailable) {
+            if (!fromPortable && portableAuthFile.isFile) {
+                val alternate = runCatching { unlockPortable(secret) }.getOrNull()
+                if (alternate != null) {
+                    if (!MessageDigest.isEqual(master, alternate)) {
+                        try {
+                            return finishPinUnlock(secret, alternate, fromPortable = true, allowLockedRebuild = false)
+                        } catch (_: VaultSnapshotUnavailable) {
+                            // Neither PIN-authenticated key could verify the original catalog.
+                        }
+                    } else alternate.fill(0)
+                }
+            }
+            finishPinUnlock(secret, master.copyOf(), fromPortable, allowLockedRebuild = true)
+        } finally {
+            master.fill(0)
+        }
+    }
+
+    private fun finishPinUnlock(secret: CharArray, master: ByteArray, fromPortable: Boolean, allowLockedRebuild: Boolean): ByteArray {
+        try {
+            // Authenticate the catalog before exposing any media. A recovered catalog was
+            // initialized from the existing snapshot; leave that snapshot and header intact
+            // during unlock. Later intentional changes will update the live catalog normally.
+            synchronized(metadataLock) {
+                val items = metadataDatabase(master, allowLockedRebuild, fromPortable).items().all().map(SecureItemEntity::toItem)
+                check(items.isNotEmpty() || !hasStoredMedia()) { "Vault media exists but its index could not be recovered" }
+                if (activeCatalogName() == metadataDatabaseName) {
+                    writePortableIndex(master, items)
+                    if (!fromPortable) writePortableAuth(secret, null, master)
+                }
+            }
+            if (fromPortable && !prefs.getBoolean(PREFER_PORTABLE_RECOVERY_PIN, false)) {
+                // The portable header still requires the vault PIN. Rebuild local wrapping only
+                // after that PIN and the vault index have authenticated successfully.
+                try {
+                    val salt = randomBytes(16)
+                    val pinKey = derive(secret, salt, ARGON_TIME, ARGON_MEMORY_KIB)
+                    val envelope = try { seal(SecretKeySpec(pinKey, "AES"), master, AUTH_AAD) }
+                    finally { pinKey.fill(0) }
+                    try {
+                        prefs.edit()
+                            .putString("salt", b64(salt))
+                            .putString("wrapped_master", b64(sealWithProviderIv(deviceKey(), envelope, DEVICE_AAD)))
+                            .putInt("argon_time", ARGON_TIME)
+                            .putInt("argon_memory_kib", ARGON_MEMORY_KIB)
+                            .apply()
+                    } finally {
+                        envelope.fill(0)
+                        salt.fill(0)
+                    }
+                } catch (_: Exception) {
+                    // Portable authentication succeeded. A failed optional rewrap must not
+                    // prevent the owner from opening and exporting their media.
+                }
+            }
+            return master
+        } catch (error: Exception) {
+            master.fill(0)
+            throw error
+        }
     }
 
     fun changeSecret(master: ByteArray, newSecret: CharArray) {
@@ -383,8 +484,11 @@ class SecureVault(
         val magic = ByteArray(BACKUP_MAGIC.size).also(header::readFully)
         require(magic.contentEquals(BACKUP_MAGIC)) { "This is not a Vault Gallery encrypted backup" }
         require(header.readInt() == BACKUP_FORMAT_VERSION) { "Unsupported Vault Gallery backup version" }
-        val time = header.readInt().coerceAtLeast(1)
-        val memory = header.readInt().coerceAtLeast(8 * 1024)
+        val time = header.readInt()
+        val memory = header.readInt()
+        require(time in 1..ARGON_TIME && memory in (8 * 1024)..ARGON_MEMORY_KIB) {
+            "Unsupported backup key settings"
+        }
         val saltLength = header.readInt()
         require(saltLength in 16..64) { "Invalid backup salt" }
         val salt = ByteArray(saltLength).also(header::readFully)
@@ -407,13 +511,16 @@ class SecureVault(
             encryptedKeyset.fill(0)
         }
         val staged = ArrayList<Pair<File, File>>()
+        val published = ArrayList<File>()
+        var indexWriteStarted = false
         return try {
             val decrypted = try {
                 keyset.getPrimitive(StreamingAead::class.java).newDecryptingStream(header, BACKUP_STREAM_AAD)
             } catch (_: Exception) {
                 throw SecurityException("Incorrect backup passphrase or damaged backup")
             }
-            ZipInputStream(BufferedInputStream(decrypted)).use { zip ->
+            val authenticated = BufferedInputStream(decrypted)
+            ZipInputStream(authenticated).use { zip ->
                 require(zip.nextEntry?.name == BACKUP_MANIFEST_ENTRY) { "Backup metadata is missing" }
                 val manifestBytes = zip.readLimited(MAX_BACKUP_MANIFEST_SIZE)
                 val manifest = try { JSONObject(manifestBytes.toString(Charsets.UTF_8)) }
@@ -431,7 +538,7 @@ class SecureVault(
                     "Not enough free space to restore this backup"
                 }
                 zip.closeEntry()
-                val existing = list(master, includeTrashed = true)
+                val existing = list(master, includeTrashed = true, validateEmpty = true)
                 val usedIds = existing.mapTo(HashSet()) { it.id }
                 val restored = ArrayList<SecureItem>(itemCount)
                 var completed = 0L
@@ -441,50 +548,65 @@ class SecureVault(
                     val id = if (usedIds.add(original.id)) original.id else UUID.randomUUID().toString().also(usedIds::add)
                     val restoredItem = original.copy(id = id)
                     val targetRoot = if (restoredItem.storagePolicy == SecureStoragePolicy.ENCRYPTED) mediaRoot else lockedRoot
-                    val temp = File(targetRoot, "$id.restore.tmp")
                     val target = File(targetRoot, if (restoredItem.storagePolicy == SecureStoragePolicy.ENCRYPTED) "$id.vg" else "$id.media")
                     require(!target.exists()) { "A restore destination already exists" }
-                    temp.delete()
+                    val temp = File.createTempFile("$id.restore-", ".tmp", targetRoot)
+                    // Register before writing: authentication, cancellation or a full disk can
+                    // interrupt this item's stream before any bytes are verified.
+                    staged += temp to target
                     val exact = ExactSizeInputStream(zip, restoredItem.sizeBytes) { itemBytes ->
                         onProgress?.invoke(completed + itemBytes, declaredBytes)
                     }
                     if (restoredItem.storagePolicy == SecureStoragePolicy.ENCRYPTED) {
                         encryptStream(master, id, exact, temp)
                         exact.verifyComplete()
-                        verifyFile(master, id, temp)
+                        verifyFile(master, id, temp, restoredItem.sizeBytes)
                     } else {
                         BufferedOutputStream(FileOutputStream(temp)).use { output -> exact.copyTo(output, STREAM_COPY_BUFFER_SIZE) }
                         exact.verifyComplete()
                     }
                     zip.closeEntry()
-                    staged += temp to target
                     restored += restoredItem
                     completed += restoredItem.sizeBytes
                 }
                 require(zip.nextEntry == null) { "Backup contains unexpected files" }
-                staged.forEach { (temp, target) ->
-                    if (!temp.renameTo(target)) {
-                        temp.copyTo(target, overwrite = false)
-                        temp.delete()
-                    }
-                }
+                // The ZIP reader can stop at the central directory. Require the encrypted
+                // stream itself to reach authenticated EOF before exposing restored media.
+                val tail = ByteArray(STREAM_COPY_BUFFER_SIZE)
                 try {
-                    writeIndex(master, existing + restored)
-                } catch (error: Throwable) {
-                    staged.forEach { (_, target) -> target.delete() }
-                    throw error
+                    while (authenticated.read(tail) != -1) Unit
+                } finally {
+                    tail.fill(0)
+                }
+                synchronized(metadataLock) {
+                    val current = list(master, includeTrashed = true, validateEmpty = true)
+                    val currentIds = current.mapTo(HashSet()) { it.id }
+                    require(restored.none { it.id in currentIds }) { "The vault changed while restoring. Try again." }
+                    staged.forEach { (temp, target) ->
+                        // No replacement of a pre-existing payload, even if it is unindexed.
+                        java.nio.file.Files.move(temp.toPath(), target.toPath())
+                        published += target
+                    }
+                    indexWriteStarted = true
+                    writeIndex(master, current + restored)
                 }
                 VaultBackupResult(restored.size, declaredBytes)
             }
         } catch (error: Throwable) {
-            staged.forEach { (temp, target) -> temp.delete(); target.delete() }
+            staged.forEach { (temp, _) -> temp.delete() }
+            // Once metadata publication starts, some verified payloads may already be indexed.
+            // Keep them rather than risk leaving committed records without their bytes.
+            if (!indexWriteStarted) published.forEach { it.delete() }
             if (error is SecurityException) throw error
             throw IOException(error.message ?: "The encrypted backup could not be restored", error)
         }
     }
 
-    fun isBiometricEnabled(): Boolean =
-        prefs.contains(BIOMETRIC_WRAPPED_MASTER_V2) || prefs.contains(BIOMETRIC_WRAPPED_MASTER_V1)
+    fun isBiometricEnabled(): Boolean = when {
+        prefs.contains(BIOMETRIC_WRAPPED_MASTER_V2) -> runCatching { biometricKey(biometricAlias) }.isSuccess
+        prefs.contains(BIOMETRIC_WRAPPED_MASTER_V1) -> runCatching { biometricKey(legacyBiometricAlias) }.isSuccess
+        else -> false
+    }
 
     fun prepareBiometricEnrollment(): Cipher {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -571,17 +693,14 @@ class SecureVault(
         deleteKeyIfPresent(legacyBiometricAlias)
     }
 
-    fun list(master: ByteArray, includeTrashed: Boolean = false): List<SecureItem> {
+    fun list(master: ByteArray, includeTrashed: Boolean = false, validateEmpty: Boolean = false): List<SecureItem> {
         val all = synchronized(metadataLock) {
             metadataDatabase(master).items().all().map(SecureItemEntity::toItem)
         }
-        val expiry = System.currentTimeMillis() - TRASH_RETENTION_MS
-        val expired = all.filter { it.isTrashed && it.trashedAtMs in 1..expiry }
-        if (expired.isNotEmpty()) {
-            expired.forEach { storageFile(it).delete(); thumbnailFile(it).delete(); contactSheetFile(it).delete() }
-            writeIndex(master, all - expired.toSet())
+        if (validateEmpty) check(all.isNotEmpty() || !hasStoredMedia()) {
+            "Vault media exists but its index could not be recovered"
         }
-        return all.filterNot { it in expired }.filter { includeTrashed || !it.isTrashed }
+        return if (includeTrashed) all else all.filterNot(SecureItem::isTrashed)
     }
 
     private fun readLegacyIndex(master: ByteArray): List<SecureItem> {
@@ -694,7 +813,8 @@ class SecureVault(
             require(size <= 0L || copiedBytes == size) {
                 "The source changed during secure import ($copiedBytes of $size bytes read)"
             }
-            if (storagePolicy == SecureStoragePolicy.ENCRYPTED) verifyFile(master, id, temp)
+            require(copiedBytes > 0L) { "The source media is empty" }
+            if (storagePolicy == SecureStoragePolicy.ENCRYPTED) verifyFile(master, id, temp, copiedBytes)
             if (!temp.renameTo(destination)) {
                 temp.copyTo(destination, overwrite = false)
                 temp.delete()
@@ -718,8 +838,7 @@ class SecureVault(
             durationMs = metadata?.duration ?: 0L,
             storagePolicy = storagePolicy,
         )
-        val items = list(master, includeTrashed = true).toMutableList().apply { add(item) }
-        writeIndex(master, items)
+        updateIndex(master) { it + item }
         return item
     }
 
@@ -731,24 +850,18 @@ class SecureVault(
         height: Int,
         mimeType: String = "image/jpeg",
         extension: String = "jpg",
-        retainSourceName: Boolean = false,
     ): SecureItem {
         val id = UUID.randomUUID().toString()
         val targetRoot = if (source.storagePolicy == SecureStoragePolicy.ENCRYPTED) mediaRoot else lockedRoot
         val temp = File(targetRoot, "$id.tmp")
         val destination = File(targetRoot, if (source.storagePolicy == SecureStoragePolicy.ENCRYPTED) "$id.vg" else "$id.media")
-        if (source.storagePolicy == SecureStoragePolicy.ENCRYPTED) {
-            BufferedInputStream(ByteArrayInputStream(encoded)).use { input -> encryptStream(master, id, input, temp) }
-            verifyFile(master, id, temp)
-        } else temp.writeBytes(encoded)
-        if (!temp.renameTo(destination)) {
-            temp.copyTo(destination, overwrite = false)
-            temp.delete()
+        ByteArrayInputStream(encoded).use {
+            publishGeneratedPayload(master, id, it, encoded.size.toLong(), source.storagePolicy, temp, destination)
         }
         val base = source.name.substringBeforeLast('.', source.name)
         val item = SecureItem(
             id = id,
-            name = if (retainSourceName) source.name else "${base}_edited_${System.currentTimeMillis()}.$extension",
+            name = "${base}_edited_${System.currentTimeMillis()}.$extension",
             mimeType = mimeType,
             dateTakenMs = source.dateTakenMs,
             sizeBytes = encoded.size.toLong(),
@@ -760,7 +873,7 @@ class SecureVault(
             longitude = source.longitude,
             storagePolicy = source.storagePolicy,
         )
-        writeIndex(master, list(master, includeTrashed = true) + item)
+        updateIndex(master) { it + item }
         return item
     }
 
@@ -783,58 +896,84 @@ class SecureVault(
         val targetRoot = if (storagePolicy == SecureStoragePolicy.ENCRYPTED) mediaRoot else lockedRoot
         val temp = File(targetRoot, "$id.tmp")
         val destination = File(targetRoot, if (storagePolicy == SecureStoragePolicy.ENCRYPTED) "$id.vg" else "$id.media")
-        if (storagePolicy == SecureStoragePolicy.ENCRYPTED) {
-            BufferedInputStream(FileInputStream(sourceFile)).use { input -> encryptStream(master, id, input, temp) }
-            verifyFile(master, id, temp)
-        } else sourceFile.copyTo(temp, overwrite = true)
-        if (!temp.renameTo(destination)) { temp.copyTo(destination, overwrite = false); temp.delete() }
+        val size = sourceFile.length()
+        sourceFile.inputStream().buffered().use {
+            publishGeneratedPayload(master, id, it, size, storagePolicy, temp, destination)
+        }
         val item = SecureItem(
             id = id, name = name, mimeType = mimeType, dateTakenMs = dateTakenMs,
-            sizeBytes = sourceFile.length(), albumName = albumName, width = width, height = height, durationMs = durationMs,
+            sizeBytes = size, albumName = albumName, width = width, height = height, durationMs = durationMs,
             tag = tag, latitude = latitude, longitude = longitude,
             storagePolicy = storagePolicy,
         )
-        writeIndex(master, list(master, includeTrashed = true) + item)
+        updateIndex(master) { it + item }
         return item
     }
 
-    fun delete(master: ByteArray, item: SecureItem) {
-        val remaining = list(master, includeTrashed = true).filterNot { it.id == item.id }
-        val file = storageFile(item)
-        val tombstone = File(file.parentFile, "${item.id}.delete")
-        if (file.exists() && !file.renameTo(tombstone)) throw IOException("Could not prepare secure deletion")
+    private fun publishGeneratedPayload(
+        master: ByteArray, id: String, input: InputStream, size: Long, policy: SecureStoragePolicy,
+        temp: File, destination: File,
+    ) {
+        require(size > 0) { "Generated media is empty" }
         try {
-            writeIndex(master, remaining)
+            if (policy == SecureStoragePolicy.ENCRYPTED) {
+                encryptStream(master, id, input, temp)
+                java.io.RandomAccessFile(temp, "rw").use { it.fd.sync() }
+                verifyFile(master, id, temp, size)
+            } else {
+                val digest = MessageDigest.getInstance("SHA-256")
+                FileOutputStream(temp).use { output ->
+                    val copied = java.security.DigestInputStream(input, digest).copyTo(output, STREAM_COPY_BUFFER_SIZE)
+                    check(copied == size) { "Generated media changed while saving" }
+                    output.fd.sync()
+                }
+                val actual = temp.inputStream().use(::editedMediaDigest)
+                check(MessageDigest.isEqual(digest.digest(), actual)) { "Could not verify the generated media" }
+            }
+            android.system.Os.rename(temp.absolutePath, destination.absolutePath)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    fun delete(master: ByteArray, item: SecureItem) {
+        synchronized(metadataLock) {
+            val items = list(master, includeTrashed = true)
+            val current = items.firstOrNull { it.id == item.id } ?: return
+            val file = storageFile(current)
+            val tombstone = File(file.parentFile, "${current.id}.delete")
+            if (file.exists() && !file.renameTo(tombstone)) throw IOException("Could not prepare secure deletion")
+            try {
+                writeIndex(master, items.filterNot { it.id == current.id })
+            } catch (error: Throwable) {
+                if (tombstone.exists()) tombstone.renameTo(file)
+                throw error
+            }
             tombstone.delete()
-            thumbnailFile(item).delete()
-            contactSheetFile(item).delete()
-        } catch (error: Throwable) {
-            if (tombstone.exists()) tombstone.renameTo(file)
-            throw error
+            thumbnailFile(current).delete()
+            contactSheetFile(current).delete()
         }
     }
 
     fun moveToTrash(master: ByteArray, item: SecureItem) {
-        val items = list(master, includeTrashed = true).map {
+        updateIndex(master) { items -> items.map {
             if (it.id == item.id) it.copy(isTrashed = true, trashedAtMs = System.currentTimeMillis()) else it
-        }
-        writeIndex(master, items)
+        } }
     }
 
     fun restore(master: ByteArray, item: SecureItem) {
-        val items = list(master, includeTrashed = true).map {
+        updateIndex(master) { items -> items.map {
             if (it.id == item.id) it.copy(isTrashed = false, trashedAtMs = 0L) else it
-        }
-        writeIndex(master, items)
+        } }
     }
 
     fun setFavourite(master: ByteArray, item: SecureItem, favourite: Boolean) {
-        writeIndex(master, list(master, includeTrashed = true).map { if (it.id == item.id) it.copy(isFavourite = favourite) else it })
+        updateIndex(master) { items -> items.map { if (it.id == item.id) it.copy(isFavourite = favourite) else it } }
     }
 
     fun setFavourite(master: ByteArray, items: Collection<SecureItem>, favourite: Boolean) {
         val ids = items.mapTo(HashSet()) { it.id }
-        writeIndex(master, list(master, includeTrashed = true).map { if (it.id in ids) it.copy(isFavourite = favourite) else it })
+        updateIndex(master) { current -> current.map { if (it.id in ids) it.copy(isFavourite = favourite) else it } }
     }
 
     fun updateMetadata(
@@ -848,7 +987,7 @@ class SecureVault(
         rating: Int? = null,
     ) {
         val ids = items.mapTo(HashSet()) { it.id }
-        writeIndex(master, list(master, includeTrashed = true).map { current ->
+        updateIndex(master) { catalog -> catalog.map { current ->
             if (current.id !in ids) current else current.copy(
                 tag = tag?.trim()?.take(60) ?: current.tag,
                 dateTakenMs = dateTakenMs ?: current.dateTakenMs,
@@ -856,15 +995,15 @@ class SecureVault(
                 longitude = if (replaceLocation) longitude else current.longitude,
                 rating = rating?.coerceIn(0, 5) ?: current.rating,
             )
-        })
+        } }
     }
 
     fun moveToAlbum(master: ByteArray, selected: List<SecureItem>, albumName: String, displayNameOverride: String? = null) {
         val ids = selected.mapTo(HashSet()) { it.id }
         val safeName = albumName.trim().ifBlank { "Imported" }
-        writeIndex(master, list(master, includeTrashed = true).map {
+        updateIndex(master) { items -> items.map {
             if (it.id in ids) it.copy(albumName = safeName, name = displayNameOverride?.trim()?.takeIf(String::isNotBlank) ?: it.name) else it
-        })
+        } }
     }
 
     fun copyToAlbum(
@@ -896,7 +1035,7 @@ class SecureVault(
                         onProgress?.invoke(transferred.coerceAtMost(expected), expected)
                     } }
                 }
-                verifyFile(master, id, encrypted)
+                verifyFile(master, id, encrypted, source.sizeBytes)
                 val destination = File(mediaRoot, "$id.vg")
                 if (!encrypted.renameTo(destination)) { encrypted.copyTo(destination, overwrite = false); encrypted.delete() }
                 source.copy(id = id, name = displayNameOverride ?: source.name, albumName = safeName, isTrashed = false, trashedAtMs = 0L)
@@ -904,7 +1043,7 @@ class SecureVault(
                 encrypted.delete()
             }
         }
-        writeIndex(master, list(master, includeTrashed = true) + copies)
+        updateIndex(master) { it + copies }
     }
 
     /** Converts selected items transactionally. The original is only removed after the replacement
@@ -915,8 +1054,6 @@ class SecureVault(
         target: SecureStoragePolicy,
         onProgress: ((Int, Int) -> Unit)? = null,
     ) {
-        val originals = list(master, includeTrashed = true)
-        var updated = originals
         selected.forEachIndexed { index, item ->
             if (item.storagePolicy == target) { onProgress?.invoke(index + 1, selected.size); return@forEachIndexed }
             val destination = if (target == SecureStoragePolicy.ENCRYPTED) encryptedFile(item) else lockedFile(item)
@@ -924,7 +1061,7 @@ class SecureVault(
             try {
                 if (target == SecureStoragePolicy.ENCRYPTED) {
                     BufferedInputStream(FileInputStream(lockedFile(item))).use { encryptStream(master, item.id, it, temp) }
-                    verifyFile(master, item.id, temp)
+                    verifyFile(master, item.id, temp, lockedFile(item).length())
                 } else {
                     BufferedOutputStream(FileOutputStream(temp)).use { output ->
                         decryptStream(master, item.id, encryptedFile(item)) { bytes, count -> output.write(bytes, 0, count) }
@@ -933,8 +1070,7 @@ class SecureVault(
                 }
                 if (destination.exists()) destination.delete()
                 if (!temp.renameTo(destination)) { temp.copyTo(destination, overwrite = true); temp.delete() }
-                updated = updated.map { if (it.id == item.id) it.copy(storagePolicy = target) else it }
-                writeIndex(master, updated)
+                updateIndex(master) { catalog -> catalog.map { if (it.id == item.id) it.copy(storagePolicy = target) else it } }
                 if (target == SecureStoragePolicy.ENCRYPTED) lockedFile(item).delete() else encryptedFile(item).delete()
                 thumbnailFile(item).delete()
                 contactSheetFile(item).delete()
@@ -961,7 +1097,7 @@ class SecureVault(
             val retriever = MediaMetadataRetriever()
             try {
                 if (item.storagePolicy == SecureStoragePolicy.LOCKED_ONLY) retriever.setDataSource(lockedFile(item).absolutePath)
-                else retriever.setDataSource(context, SecureMediaProvider.uri(context, item))
+                else retriever.setDataSource(videoPreviewSource(master, item))
                 retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             } finally {
                 retriever.release()
@@ -991,9 +1127,9 @@ class SecureVault(
     }
 
     fun emptyTrash(master: ByteArray) {
-        val items = list(master, includeTrashed = true)
-        items.filter { it.isTrashed }.forEach { storageFile(it).delete(); thumbnailFile(it).delete(); contactSheetFile(it).delete() }
-        writeIndex(master, items.filterNot { it.isTrashed })
+        synchronized(metadataLock) {
+            list(master, includeTrashed = true).filter(SecureItem::isTrashed).forEach { delete(master, it) }
+        }
     }
 
     fun decryptBytes(master: ByteArray, item: SecureItem, maxBytes: Int = 64 * 1024 * 1024): ByteArray {
@@ -1108,7 +1244,7 @@ class SecureVault(
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayNameOverride?.takeIf { it.isNotBlank() } ?: item.name)
             put(MediaStore.MediaColumns.MIME_TYPE, item.mimeType)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$safeAlbum/")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, com.danyal.vaultgallery.destinationPath(albumOverride?.takeIf { it.isNotBlank() } ?: safeAlbum))
             put(MediaStore.MediaColumns.IS_PENDING, 1)
             put(MediaStore.MediaColumns.DATE_ADDED, System.currentTimeMillis() / 1000L)
             put(MediaStore.MediaColumns.DATE_MODIFIED, System.currentTimeMillis() / 1000L)
@@ -1180,10 +1316,7 @@ class SecureVault(
                     plain.open()
                     encryptStream(master, item.id, BufferedInputStream(plain), replacement)
                 }
-                verifyFile(master, item.id, replacement)
-                require(plaintextLength(master, item, replacement) == item.sizeBytes || item.sizeBytes < 0L) {
-                    "Secure migration length mismatch for ${item.name}"
-                }
+                verifyFile(master, item.id, replacement, item.sizeBytes)
                 require(source.renameTo(backup)) { "Could not preserve legacy secure file" }
                 if (!replacement.renameTo(source)) {
                     backup.renameTo(source)
@@ -1199,12 +1332,6 @@ class SecureVault(
             }
         }
         return migrated
-    }
-
-    private fun plaintextLength(master: ByteArray, item: SecureItem, source: File): Long {
-        var length = 0L
-        decryptStream(master, item.id, source) { _, count -> length += count }
-        return length
     }
 
     /**
@@ -1255,6 +1382,8 @@ class SecureVault(
             metadataDb = null
             metadataPassphrase?.fill(0)
             metadataPassphrase = null
+            val activeCatalog = activeCatalogName()
+            if (activeCatalog != metadataDatabaseName) context.deleteDatabase(activeCatalog)
             context.deleteDatabase(metadataDatabaseName)
         }
         root.deleteRecursively()
@@ -1328,12 +1457,23 @@ class SecureVault(
     }
 
     fun readAt(master: ByteArray, item: SecureItem, offset: Long, requested: Int, destination: ByteArray): Int {
+        return readItemRange(fileKey(master, item.id), item, offset, requested, destination)
+    }
+
+    internal fun playbackKey(master: ByteArray, item: SecureItem) = fileKey(master, item.id)
+
+    internal fun readItemRange(rangeKey: ByteArray, item: SecureItem, offset: Long, requested: Int, destination: ByteArray): Int = try {
+        readRange(rangeKey, item, offset, requested, destination)
+    } finally {
+        rangeKey.fill(0)
+    }
+
+    private fun readRange(rangeKey: ByteArray, item: SecureItem, offset: Long, requested: Int, destination: ByteArray): Int {
         if (requested <= 0 || offset >= item.sizeBytes) return -1
-        val count = minOf(requested, destination.size, (item.sizeBytes - offset).toInt())
+        val count = minOf(requested.toLong(), destination.size.toLong(), item.sizeBytes - offset).toInt()
         if (item.storagePolicy == SecureStoragePolicy.LOCKED_ONLY) {
             return RandomAccessFile(lockedFile(item), "r").use { file -> file.seek(offset); file.read(destination, 0, count) }
         }
-        val rangeKey = fileKey(master, item.id)
         val encrypted = encryptedFile(item)
         val source = if (isStreamingFile(encrypted)) {
             TinkStreamingDataSource(encrypted, rangeKey, item.id)
@@ -1343,7 +1483,7 @@ class SecureVault(
         return try {
             source.open(DataSpec.Builder().setUri(Uri.EMPTY).setPosition(offset).setLength(count.toLong()).build())
             source.read(destination, 0, count)
-        } finally { source.close(); rangeKey.fill(0) }
+        } finally { source.close() }
     }
 
     private fun readPlain(master: ByteArray, item: SecureItem, consumer: (ByteArray, Int) -> Unit) {
@@ -1361,6 +1501,19 @@ class SecureVault(
         }
     }
 
+    // Decode within the active vault, without a second catalog lookup or external share grant.
+    private fun videoPreviewSource(master: ByteArray, item: SecureItem) = object : android.media.MediaDataSource() {
+        override fun getSize() = item.sizeBytes
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (size == 0) return 0
+            val target = if (offset == 0) buffer else ByteArray(size)
+            val count = this@SecureVault.readAt(master, item, position, size, target)
+            if (offset != 0 && count > 0) target.copyInto(buffer, offset, 0, count)
+            return count
+        }
+        override fun close() = Unit // The caller owns the session key.
+    }
+
     fun loadOrCreateVideoContactSheet(master: ByteArray, item: SecureItem, frameCount: Int = 12): Bitmap? {
         require(item.isVideo)
         val cache = contactSheetFile(item)
@@ -1375,7 +1528,7 @@ class SecureVault(
         val retriever = MediaMetadataRetriever()
         try {
             if (item.storagePolicy == SecureStoragePolicy.LOCKED_ONLY) retriever.setDataSource(lockedFile(item).absolutePath)
-            else retriever.setDataSource(context, SecureMediaProvider.uri(context, item))
+            else retriever.setDataSource(videoPreviewSource(master, item))
             val duration = item.durationMs.coerceAtLeast(1L)
             repeat(frameCount.coerceIn(8, 16)) { index ->
                 retriever.getFrameAtTime(duration * 1_000L * index / (frameCount - 1).coerceAtLeast(1), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { frame ->
@@ -1401,14 +1554,24 @@ class SecureVault(
 
     private fun writeIndex(master: ByteArray, items: List<SecureItem>) {
         synchronized(metadataLock) {
-            metadataDatabase(master).items().replace(items.map(SecureItem::toEntity))
-            writePortableIndex(master, items)
+            val database = metadataDatabase(master)
+            database.runInTransaction {
+                database.items().replace(items.map(SecureItem::toEntity))
+                writePortableIndex(master, items)
+            }
+        }
+    }
+
+    private fun updateIndex(master: ByteArray, change: (List<SecureItem>) -> List<SecureItem>) {
+        synchronized(metadataLock) {
+            writeIndex(master, change(list(master, includeTrashed = true)))
         }
     }
 
     private fun snapshotPortableIndex(master: ByteArray) {
         synchronized(metadataLock) {
             val items = metadataDatabase(master).items().all().map(SecureItemEntity::toItem)
+            check(items.isNotEmpty() || !hasStoredMedia()) { "Vault media exists but its index could not be recovered" }
             writePortableIndex(master, items)
         }
     }
@@ -1509,8 +1672,8 @@ class SecureVault(
         val pinKey = derive(secret, salt, time, memory)
         return try {
             open(SecretKeySpec(pinKey, "AES"), envelope, PORTABLE_AUTH_AAD)
-        } catch (_: Exception) {
-            throw SecurityException("Incorrect PIN or passphrase")
+        } catch (_: AEADBadTagException) {
+            throw IncorrectVaultCredential()
         } finally {
             pinKey.fill(0)
             envelope.fill(0)
@@ -1544,31 +1707,173 @@ class SecureVault(
 
     private fun atomicWrite(destination: File, bytes: ByteArray) {
         destination.parentFile?.mkdirs()
-        val temp = File(destination.parentFile, "${destination.name}.tmp")
-        FileOutputStream(temp).use { output ->
-            output.write(bytes)
-            output.flush()
-            output.fd.sync()
-        }
-        if (destination.exists() && !destination.delete()) throw IOException("Could not replace ${destination.name}")
-        if (!temp.renameTo(destination)) {
-            temp.copyTo(destination, overwrite = true)
+        val parent = checkNotNull(destination.parentFile)
+        val temp = File.createTempFile(destination.name, ".tmp", parent)
+        try {
+            FileOutputStream(temp).use { output ->
+                output.write(bytes)
+                output.flush()
+                output.fd.sync()
+            }
+            // A same-directory rename replaces the old entry atomically. Never unlink the
+            // only recovery snapshot or fall back to truncating it when a rename fails.
+            android.system.Os.rename(temp.absolutePath, destination.absolutePath)
+        } catch (error: android.system.ErrnoException) {
+            throw IOException("Could not publish the vault recovery file", error)
+        } finally {
             temp.delete()
         }
     }
 
-    private fun metadataDatabase(master: ByteArray): SecureMetadataDatabase {
+    private val recoveryCatalogPrefix get() = "${metadataDatabaseName.removeSuffix(".db")}-recovery-"
+
+    private fun activeCatalogName(): String {
+        val saved = prefs.getString(RECOVERY_CATALOG_PREF, null) ?: return metadataDatabaseName
+        val suffix = saved.takeIf { it.startsWith(recoveryCatalogPrefix) && it.endsWith(".db") }
+            ?.removePrefix(recoveryCatalogPrefix)?.removeSuffix(".db")
+        check(suffix != null && isCanonicalVaultId(suffix)) { "Invalid recovery catalog reference" }
+        return saved
+    }
+
+    private fun isCanonicalVaultId(id: String): Boolean =
+        runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)
+
+    private fun openCatalog(passphrase: ByteArray, name: String): SecureMetadataDatabase {
+        val opened = SecureMetadataDatabase.open(context, passphrase, name)
+        try {
+            // SQLCipher authenticates the database on first use, not at Room construction.
+            opened.openHelper.writableDatabase
+            return opened
+        } catch (error: Throwable) {
+            runCatching { opened.close() }
+            throw error
+        }
+    }
+
+    internal fun recoveredWithoutAlbumMetadata(): Boolean = prefs.getBoolean(LOCKED_ONLY_REBUILD_PREF, false)
+
+    private fun recoverCatalog(master: ByteArray, passphrase: ByteArray, allowLockedRebuild: Boolean, fromPortable: Boolean): SecureMetadataDatabase {
+        val snapshot = try {
+            check(indexFile.isFile) { "No catalog snapshot" }
+            readLegacyIndex(master).also { items ->
+                check(items.all { isCanonicalVaultId(it.id) } && items.map { it.id }.toSet().size == items.size)
+            }.map { item ->
+                // A storage-mode change can preserve the same item ID but leave the snapshot
+                // with the previous mode. Match an existing clear payload by ID and byte length.
+                val clear = lockedFile(item)
+                if (item.storagePolicy == SecureStoragePolicy.ENCRYPTED && !encryptedFile(item).exists() &&
+                    clear.isFile && item.sizeBytes > 0 && clear.length() == item.sizeBytes
+                ) item.copy(storagePolicy = SecureStoragePolicy.LOCKED_ONLY) else item
+            }.also { items ->
+                check(!hasStoredMedia() || items.any { storageFile(it).isFile })
+            }
+        } catch (error: Exception) {
+            if (!allowLockedRebuild) throw VaultSnapshotUnavailable(error)
+            null
+        }
+        val items = snapshot ?: rebuildLockedOnlyItems()
+        val name = "$recoveryCatalogPrefix${UUID.randomUUID()}.db"
+        val db = openCatalog(passphrase, name)
+        try {
+            val expected = items.map(SecureItem::toEntity).associateBy { it.id }
+            db.items().replace(expected.values.toList())
+            check(db.items().all().associateBy { it.id } == expected) { "Could not verify the recovered catalog" }
+            if (snapshot == null && indexFile.isFile) {
+                val preserved = File(root, "index.before-catalog-recovery.vgi")
+                if (!preserved.exists()) atomicWrite(preserved, indexFile.readBytes())
+            }
+            check(prefs.edit().putString(RECOVERY_CATALOG_PREF, name)
+                .putBoolean(PREFER_PORTABLE_RECOVERY_PIN, fromPortable)
+                .putBoolean(LOCKED_ONLY_REBUILD_PREF, snapshot == null).commit()) {
+                "Could not activate the recovered catalog"
+            }
+            return db
+        } catch (error: Throwable) {
+            runCatching { db.close() }
+            // Leave even this candidate in place on ambiguous failures; do not remove the
+            // source database, portable index, recovery header, or any media.
+            throw error
+        }
+    }
+
+    private fun rebuildLockedOnlyItems(): List<SecureItem> {
+        // This is a PIN-only emergency path. Never guess a key or attempt to reclassify
+        // encrypted payloads. Leave every source file in its original location.
+        val encrypted = mediaRoot.listFiles() ?: throw IOException("Could not inspect encrypted storage")
+        check(encrypted.none { it.isFile && it.name.endsWith(".vg") }) {
+            "Encrypted media requires its authenticated catalog"
+        }
+        val locked = lockedRoot.listFiles() ?: throw IOException("Could not inspect locked-only storage")
+        val payloads = locked.filter { it.isFile && it.name.endsWith(".media") }
+        check(payloads.isNotEmpty() && payloads.all { isCanonicalVaultId(it.nameWithoutExtension) }) {
+            "No recoverable locked-only catalog"
+        }
+        return payloads.sortedWith(compareByDescending<File> { it.lastModified() }.thenBy { it.name })
+            .mapIndexed { index, file ->
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var mime = bounds.outMimeType?.takeIf { it.startsWith("image/") }
+                var width = bounds.outWidth.coerceAtLeast(0)
+                var height = bounds.outHeight.coerceAtLeast(0)
+                var duration = 0L
+                if (mime == null) {
+                    val reader = MediaMetadataRetriever()
+                    try {
+                        reader.setDataSource(file.absolutePath)
+                        if (reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes") {
+                            mime = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+                                ?.takeIf { it.startsWith("video/") } ?: "video/mp4"
+                            width = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                            height = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                            duration = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        }
+                    } catch (_: Exception) {
+                        // Keep unknown payloads in the catalog instead of dropping any files.
+                    } finally {
+                        runCatching { reader.release() }
+                    }
+                }
+                val extension = mime?.let { android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+                    ?: if (mime?.startsWith("video/") == true) "mp4" else "bin"
+                SecureItem(
+                    id = file.nameWithoutExtension,
+                    name = "Recovered ${index + 1}.$extension",
+                    mimeType = mime ?: "application/octet-stream",
+                    dateTakenMs = file.lastModified(),
+                    sizeBytes = file.length(),
+                    albumName = "Recovered media",
+                    width = width,
+                    height = height,
+                    durationMs = duration,
+                    storagePolicy = SecureStoragePolicy.LOCKED_ONLY,
+                )
+            }
+    }
+
+    private fun metadataDatabase(master: ByteArray, allowLockedRebuild: Boolean = false, fromPortable: Boolean = false): SecureMetadataDatabase {
         metadataDb?.let { return it }
         return synchronized(metadataLock) {
             metadataDb?.let { return@synchronized it }
             val passphrase = fileKey(master, "metadata-database")
             try {
-                val opened = SecureMetadataDatabase.open(context, passphrase, metadataDatabaseName)
-                // Force SQLCipher to authenticate before releasing the derived passphrase.
-                opened.openHelper.writableDatabase
-                if (opened.items().all().isEmpty() && indexFile.exists()) {
-                    val legacy = readLegacyIndex(master)
-                    opened.items().replace(legacy.map(SecureItem::toEntity))
+                val name = activeCatalogName()
+                val opened = try {
+                    openCatalog(passphrase, name)
+                } catch (error: Exception) {
+                    // A previously recovered catalog may contain newer edits. Don't silently
+                    // switch it back to an older snapshot on a second failure.
+                    if (name != metadataDatabaseName ||
+                        generateSequence<Throwable>(error) { it.cause }.take(8).none { it is SQLiteNotADatabaseException }) throw error
+                    recoverCatalog(master, passphrase, allowLockedRebuild, fromPortable)
+                }
+                try {
+                    if (activeCatalogName() == metadataDatabaseName && opened.items().all().isEmpty() && indexFile.exists()) {
+                        val legacy = readLegacyIndex(master)
+                        opened.items().replace(legacy.map(SecureItem::toEntity))
+                    }
+                } catch (error: Throwable) {
+                    runCatching { opened.close() }
+                    throw error
                 }
                 opened.also {
                     metadataPassphrase?.fill(0)
@@ -1713,10 +2018,10 @@ class SecureVault(
         else ByteArray(STREAM_MAGIC.size).also(input::readFully).contentEquals(STREAM_MAGIC)
     }
 
-    private fun verifyFile(master: ByteArray, objectId: String, source: File) {
+    private fun verifyFile(master: ByteArray, objectId: String, source: File, expectedBytes: Long) {
         var verified = 0L
         decryptStream(master, objectId, source) { _, count -> verified += count }
-        require(verified >= 0) { "Secure verification failed" }
+        require(verified > 0 && (expectedBytes < 0 || verified == expectedBytes)) { "Secure media length mismatch" }
     }
 
     private fun fileKey(master: ByteArray, objectId: String): ByteArray {
@@ -1747,9 +2052,13 @@ class SecureVault(
         }
     }
 
-    private fun deviceKey(): SecretKey {
+    private fun existingDeviceKey(): SecretKey? {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
+        return keyStore.getKey(alias, null) as? SecretKey
+    }
+
+    private fun deviceKey(): SecretKey {
+        existingDeviceKey()?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         generator.init(
             KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
@@ -1802,13 +2111,21 @@ class SecureVault(
     private fun unb64(value: String) = Base64.decode(value, Base64.NO_WRAP)
 
     companion object {
+        private const val RECOVERY_CATALOG_PREF = "active_recovery_catalog"
+        private const val LOCKED_ONLY_REBUILD_PREF = "recovered_without_album_metadata"
+        private const val PREFER_PORTABLE_RECOVERY_PIN = "recovery_use_portable_pin"
+        private val catalogLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
         @Suppress("DEPRECATION")
         fun persistentRoot(): File = File(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
             "VaultGallery/SecureVault",
         )
 
+        private fun isIsolatedQa(context: Context) =
+            com.danyal.vaultgallery.BuildConfig.DEBUG && context.packageName.endsWith(".debug.qa")
+
         fun hasPersistentStorageAccess(context: Context): Boolean = when {
+            isIsolatedQa(context) -> true
             Build.VERSION.SDK_INT >= 30 -> Environment.isExternalStorageManager()
             Build.VERSION.SDK_INT >= 23 -> context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -1870,7 +2187,6 @@ class SecureVault(
         private const val GCM_TAG_SIZE = 16
         private const val ARGON_TIME = 3
         private const val ARGON_MEMORY_KIB = 65_536
-        private const val TRASH_RETENTION_MS = 30L * 24 * 60 * 60 * 1000
         private const val TRANSFER_SESSION_LIFETIME_MS = 24L * 60 * 60 * 1000
         private const val PORTABLE_AUTH_VERSION = 1
         private const val RECOVERY_KEY_VERSION = 1
@@ -2016,7 +2332,7 @@ private class TinkStreamingDataSource(
             encryptedKeyset.fill(0)
         }
         val raw = java.nio.channels.FileChannel.open(file.toPath(), StandardOpenOption.READ)
-        val offset = OffsetSeekableByteChannel(raw, payloadOffset)
+        val offset = OffsetSeekableByteChannel(raw, payloadOffset).apply { position(0) }
         val decrypted = try {
             handle.getPrimitive(StreamingAead::class.java)
                 .newSeekableDecryptingChannel(offset, secureStreamAad(objectId))
@@ -2024,12 +2340,17 @@ private class TinkStreamingDataSource(
             offset.close()
             throw error
         }
-        val size = decrypted.size()
-        if (dataSpec.position > size) {
+        val size = try {
+            // Tink selects the streaming key on the first read. Before that, size() throws.
+            check(decrypted.read(ByteBuffer.allocate(1)) == 1) { "Empty secure media" }
+            val length = decrypted.size()
+            if (dataSpec.position > length) throw IOException("Position outside secure media")
+            decrypted.position(dataSpec.position)
+            length
+        } catch (error: Throwable) {
             decrypted.close()
-            throw IOException("Position outside secure media")
+            throw error
         }
-        decrypted.position(dataSpec.position)
         channel = decrypted
         remaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) size - dataSpec.position
         else minOf(dataSpec.length, size - dataSpec.position)
@@ -2051,10 +2372,10 @@ private class TinkStreamingDataSource(
     override fun getUri(): Uri = Uri.fromFile(file)
 
     override fun close() {
-        channel?.close()
+        val active = channel ?: return
         channel = null
         remaining = 0L
-        transferEnded()
+        try { active.close() } finally { transferEnded() }
     }
 }
 

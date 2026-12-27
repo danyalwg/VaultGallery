@@ -40,13 +40,19 @@ class PhotoPresetStore(context: Context) {
     suspend fun delete(id: String) = mutate { it.filterNot { preset -> preset.id == id } }
 
     private suspend fun mutate(transform: (List<PhotoPreset>) -> List<PhotoPreset>) = withContext(Dispatchers.IO) {
-        val current = if (destination.isFile) runCatching {
+        val current = if (destination.isFile) {
             json.decodeFromString(ListSerializer(PhotoPreset.serializer()), destination.readText())
-        }.getOrDefault(emptyList()) else emptyList()
+        } else emptyList()
         val next = transform(current)
-        val temporary = File(destination.parentFile, ".${destination.name}.tmp")
-        temporary.writeText(json.encodeToString(ListSerializer(PhotoPreset.serializer()), next))
-        if (destination.exists()) destination.delete()
-        require(temporary.renameTo(destination)) { "Could not save photo presets" }
+        val temporary = File.createTempFile(".presets-", ".tmp", destination.parentFile)
+        try {
+            temporary.outputStream().use {
+                it.write(json.encodeToString(ListSerializer(PhotoPreset.serializer()), next).toByteArray())
+                it.fd.sync()
+            }
+            android.system.Os.rename(temporary.absolutePath, destination.absolutePath)
+        } finally {
+            temporary.delete()
+        }
     }
 }

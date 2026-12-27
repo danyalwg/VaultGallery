@@ -33,6 +33,44 @@ class RealtimeEditorInteractionTest {
     }
 
     @Test
+    fun lockedPhotoCropCornerRespondsToVerticalOnlyDrag() {
+        val initial = Rect(.1625f, .05f, .8375f, .95f)
+        val resized = updateCropRect(
+            original = initial,
+            drag = CropDrag.TOP_LEFT,
+            delta = Offset(0f, 20f),
+            size = IntSize(1_000, 1_000),
+            imageWidth = 640,
+            imageHeight = 480,
+            lockedRatio = 1f,
+        )
+
+        assertTrue("Vertical handle movement should resize the crop", resized.width < initial.width)
+        assertEquals("Locked ratio should be preserved", 1f, resized.width * 640f / (resized.height * 480f), .002f)
+        assertEquals("Opposite corner should stay anchored", initial.right, resized.right, .0001f)
+        assertEquals("Opposite corner should stay anchored", initial.bottom, resized.bottom, .0001f)
+    }
+
+    @Test
+    fun lockedPhotoCropCornerRespondsToHorizontalOnlyDrag() {
+        val initial = Rect(.1625f, .05f, .8375f, .95f)
+        val resized = updateCropRect(
+            original = initial,
+            drag = CropDrag.TOP_LEFT,
+            delta = Offset(20f, 0f),
+            size = IntSize(1_000, 1_000),
+            imageWidth = 640,
+            imageHeight = 480,
+            lockedRatio = 1f,
+        )
+
+        assertTrue("Horizontal handle movement should resize the crop", resized.width < initial.width)
+        assertEquals("Locked ratio should be preserved", 1f, resized.width * 640f / (resized.height * 480f), .002f)
+        assertEquals("Opposite corner should stay anchored", initial.right, resized.right, .0001f)
+        assertEquals("Opposite corner should stay anchored", initial.bottom, resized.bottom, .0001f)
+    }
+
+    @Test
     fun videoCropProducesEveryIntermediateHandleState() {
         val initial = VideoCropRect(.1f, .1f, .9f, .9f)
         val frames = (1..30).map { step ->

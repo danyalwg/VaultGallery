@@ -1,6 +1,7 @@
 package com.danyal.vaultgallery.editor
 
 import android.content.Context
+import android.system.Os
 import java.io.File
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
@@ -29,10 +30,16 @@ class EditProjectStore(context: Context) {
     suspend fun videoProjects(): List<VideoEditProject> = readDirectory("video-") { json.decodeFromString(VideoEditProject.serializer(), it) }
 
     private suspend fun writeAtomic(destination: File, contents: String) = withContext(Dispatchers.IO) {
-        val temporary = File(destination.parentFile, ".${destination.name}.tmp")
-        temporary.writeText(contents)
-        if (destination.exists()) destination.delete()
-        require(temporary.renameTo(destination)) { "Could not save edit project" }
+        val temporary = File.createTempFile(".${destination.name}-", ".tmp", root)
+        try {
+            temporary.outputStream().use {
+                it.write(contents.toByteArray(Charsets.UTF_8))
+                it.fd.sync()
+            }
+            Os.rename(temporary.absolutePath, destination.absolutePath)
+        } finally {
+            temporary.delete()
+        }
     }
 
     private suspend fun <T> read(file: File, decode: (String) -> T): T? = withContext(Dispatchers.IO) {

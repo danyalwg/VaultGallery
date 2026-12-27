@@ -49,34 +49,46 @@ internal class GallerySearchIndex(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
-    fun indexMedia(media: List<GalleryMedia>) {
+    /** A MediaStore snapshot can be partial (permission changes, trash, unmounted storage).
+     * An absent row is not authorization to delete its tags, OCR, or ratings. Search results
+     * are intersected with the current visible media by the caller. */
+    fun indexMedia(media: List<GalleryMedia>): Boolean {
+        if (media.isEmpty()) return false
         val db = writableDatabase
-        val activeKeys = media.mapTo(HashSet()) { publicKey(it.id) }
+        var changed = false
         db.beginTransaction()
         try {
+            val metadata = db.query(
+                "media_documents", arrayOf("media_key", "display_name", "folder"),
+                "media_key LIKE 'public:%'", null, null, null, null,
+            ).use { cursor ->
+                buildMap {
+                    while (cursor.moveToNext()) put(cursor.getString(0), cursor.getString(1) to cursor.getString(2))
+                }
+            }
+            val now = System.currentTimeMillis()
             media.forEach { item ->
                 val key = publicKey(item.id)
-                db.execSQL("INSERT OR IGNORE INTO media_documents(media_key) VALUES(?)", arrayOf(key))
-                db.update(
-                    "media_documents",
-                    ContentValues().apply {
-                        put("display_name", item.name)
-                        put("folder", item.bucketName)
-                        put("updated_at", System.currentTimeMillis())
-                    },
-                    "media_key=?",
-                    arrayOf(key),
-                )
-            }
-            db.query("media_documents", arrayOf("media_key"), "media_key LIKE 'public:%'", null, null, null, null).use { cursor ->
-                val stale = ArrayList<String>()
-                while (cursor.moveToNext()) cursor.getString(0).takeIf { it !in activeKeys }?.let(stale::add)
-                stale.forEach { db.delete("media_documents", "media_key=?", arrayOf(it)) }
+                val existing = metadata[key]
+                if (existing?.first == item.name && existing.second == item.bucketName) return@forEach
+                val values = ContentValues().apply {
+                    put("display_name", item.name)
+                    put("folder", item.bucketName)
+                    put("updated_at", now)
+                }
+                if (existing == null) {
+                    values.put("media_key", key)
+                    db.insertOrThrow("media_documents", null, values)
+                } else {
+                    db.update("media_documents", values, "media_key=?", arrayOf(key))
+                }
+                changed = true
             }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
+        return changed
     }
 
     fun updateOcr(mediaId: Long, text: String) = updateText(publicKey(mediaId), "ocr_text", text)
